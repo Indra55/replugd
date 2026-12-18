@@ -6,12 +6,6 @@ Linux device-mapper queues disk I/O while the drive is missing. A small Rust ser
 
 **Recovery can wait indefinitely.** A matching disk ID cannot prove the contents are unchanged. A drive that loses acknowledged writes can still corrupt data. Keep independent backups.
 
-## Demo
-
-https://github.com/user-attachments/assets/4194d78b-c392-4595-be97-456d6bb960e6
-
-
-*Click to open/download the demo video with audio (`replugd-demo.mp4`, 8.6 MB).*
 
 ## Try it in QEMU
 
