@@ -1,0 +1,8 @@
+# The laptop display is primary. The serial mirror is for headless VM tests.
+export b=/usr/bin/busybox
+say() {
+    printf '%s\n' "$*" >/dev/tty1
+    if [ -c /dev/ttyS0 ]; then
+        printf '%s\n' "$*" >/dev/ttyS0 2>/dev/null || :
+    fi
+}

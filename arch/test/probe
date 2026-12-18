@@ -1,0 +1,45 @@
+#!/usr/bin/busybox sh
+set -eu
+b=/usr/bin/busybox
+mount -o remount,rw /
+mount /dev/mapper/usbroot-home /home
+cg=/sys/fs/cgroup/user.slice
+$b mkdir -p "$cg"
+$b grep -q ' / .* - ext4 ' /proc/self/mountinfo
+systemctl is-active --quiet usb-root.service
+[ "$(replugd status)" = online ]
+
+# The observer stays outside user.slice. Only the heartbeat goes inside.
+$b sh -ec '
+    echo $$ > /sys/fs/cgroup/user.slice/cgroup.procs
+    while true; do
+        echo x >> /run/tick
+        /usr/bin/busybox sleep 0.1
+    done
+' &
+while [ ! -s /run/tick ]; do $b sleep 0.1; done
+exec 3>/record 4>/home/record
+echo before >&3
+echo before >&4
+$b sync
+echo PROBE_READY
+until $b grep -qx "frozen 1" "$cg/cgroup.events"; do $b sleep 0.1; done
+tick=$($b wc -c < /run/tick)
+$b sleep 0.5
+[ "$tick" = "$($b wc -c < /run/tick)" ]
+echo PROBE_FROZEN
+echo after >&3
+echo after >&4
+$b sync &
+sync_pid=$!
+until $b grep -q "GPT mismatch" /run/usb-root/state; do $b sleep 0.1; done
+[ "$tick" = "$($b wc -c < /run/tick)" ]
+echo PROBE_REJECTED
+wait "$sync_pid"
+while [ "$tick" = "$($b wc -c < /run/tick)" ]; do $b sleep 0.1; done
+[ "$(replugd status)" = online ]
+exec 3>&- 4>&-
+umount /home
+mount -o remount,ro /
+echo PROBE_RESUMED
+$b poweroff -f

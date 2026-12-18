@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "seed": 1427,
+  "outage_ms": 5000,
+  "faults": ["flush", "sqlite_wal", "read", "write", "wrong_disk", "flap"]
+}

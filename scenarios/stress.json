@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "seed": 7739,
+  "outage_ms": 2000,
+  "faults": [
+    "write", "flap", "read", "wrong_disk", "flush", "sqlite_wal",
+    "flap", "wrong_disk", "write", "read", "flush", "sqlite_wal"
+  ]
+}

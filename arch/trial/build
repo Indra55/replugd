@@ -1,0 +1,47 @@
+#!/usr/bin/bash
+# Prepare an optional boot entry. Never write to /boot from this builder.
+set -euo pipefail
+(( EUID != 0 && $# == 0 ))
+cd "$(dirname "$0")/../.."
+umask 077
+state=${XDG_STATE_HOME:-$HOME/.local/state}/usb-root
+cmp /boot/vmlinuz-linux "/usr/lib/modules/$(uname -r)/vmlinuz"
+[[ ! -e /etc/fstab.initramfs && ! -e /boot/grub/custom.cfg ]]
+[[ $(awk '!/^($|#)/ {print $2}' /etc/fstab | sort | xargs) == '/ /boot /boot/efi /home' ]]
+./arch/build
+mkdir -p "$state"
+out=$(mktemp -d "$state/trial.XXXXXXXX")
+export USBROOT_PREFIX=$out/stage
+export MKINITCPIO_INSTALL="$USBROOT_PREFIX/usr/lib/initcpio/install:/usr/lib/initcpio/install"
+mkdir -p "$USBROOT_PREFIX/etc/udev/rules.d"
+tar -xf dist/replugd-arch-x86_64.tar.gz -C "$USBROOT_PREFIX"
+cd "$out"
+stage/usr/bin/replugd trial-profile > stage/etc/usb-root.json
+jq -e '(.volumes | map(.name) | sort) == ["boot","efi","home","root"]' stage/etc/usb-root.json >/dev/null
+stage/usr/bin/replugd rules <stage/etc/usb-root.json >stage/etc/udev/rules.d/99-usb-root.rules
+udevadm verify "$out/stage/etc/udev/rules.d/99-usb-root.rules"
+boot_id=$(jq -r '.volumes[] | select(.name=="boot") | .uuid' stage/etc/usb-root.json)
+cat /etc/mkinitcpio.conf >config
+cat >>config <<'CONF'
+
+MODULES+=(vfat nls_cp437 nls_iso8859-1)
+BINARIES+=(/usr/bin/fsck.fat /usr/bin/fsck.vfat)
+HOOKS+=(usb-root)
+CONF
+mkinitcpio --nopost -c "$out/config" -g "$out/initramfs-linux-usbroot.img"
+cat >args <<'ARGS'
+root=/dev/mapper/usbroot-root rootfstype=ext4 rootflags=errors=remount-ro rw usbroot=1 usbroot.trial=1 systemd.gpt_auto=no noresume systemd.swap=no fstab=no systemd.mount-extra=/dev/mapper/usbroot-home:/home:ext4:defaults systemd.mount-extra=/dev/mapper/usbroot-boot:/boot:ext4:defaults systemd.mount-extra=/dev/mapper/usbroot-efi:/boot/efi:vfat:defaults,nofail
+ARGS
+cat >custom.cfg <<GRUB
+menuentry 'Arch Linux (USB Recovery - experimental)' --class arch --class gnu-linux --class os --id usbroot-trial {
+    insmod part_gpt
+    insmod ext2
+    search --no-floppy --fs-uuid --set=root $boot_id
+    linux /vmlinuz-linux $(cat args)
+    initrd /initramfs-linux-usbroot.img
+}
+GRUB
+grub-script-check custom.cfg
+sha256sum custom.cfg initramfs-linux-usbroot.img /boot/vmlinuz-linux /etc/fstab > sums
+echo "$out" > "$state/last-trial"
+echo "Trial staged. Run ./arch/trial/test to rehearse."

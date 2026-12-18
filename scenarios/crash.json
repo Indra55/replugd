@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "seed": 4587,
+  "outage_ms": 3000,
+  "faults": ["sqlite_wal", "flush"],
+  "crash_after_sync": true
+}

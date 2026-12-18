@@ -1,0 +1,21 @@
+[package]
+name = "replugd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "replugd"
+
+[[bin]]
+name = "replugd-lab"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+crc32fast = "1.5"
+rustix = { version = "1", features = ["mount", "process", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

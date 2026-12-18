@@ -1,0 +1,46 @@
+#!/usr/bin/busybox sh
+# Only the disposable image has this initrd pre-start command. Bind its fixed
+# GPT and filesystem IDs to the enclosure serial and real capacity in RAM.
+set -eu
+. /messages
+[ -e /etc/initrd-release ]
+$b grep -qw usbroot_demo=1 /proc/cmdline
+guid=$($b cat /etc/demo-guid)
+say "USB ROOT TEST    Checking the test stick. Keep it connected."
+refuse() {
+    say "STOP    $*"
+    say "No test started. Shutting down in 15 seconds."
+    $b sleep 15
+    $b poweroff -f
+    exit 1
+}
+find_image() {
+    found=
+    for disk in /sys/block/sd*; do
+        [ -r "$disk/dev" ] || continue
+        db=/run/udev/data/b$($b cat "$disk/dev")
+        [ -r "$db" ] || continue
+        $b grep -qx "E:ID_PART_TABLE_UUID=$guid" "$db" || continue
+        [ -z "$found" ] || refuse "Duplicate test disks."
+        found=$disk
+    done
+    [ -n "$found" ]
+}
+i=0
+until find_image; do
+    i=$((i+1))
+    [ "$i" -lt 120 ] || refuse "Test disk ID unavailable."
+    $b sleep 0.25
+done
+parent=$($b readlink -f "$found")
+while [ "$parent" != /sys ] && [ ! -r "$parent/idVendor" ]; do parent=${parent%/*}; done
+[ -r "$parent/idProduct" ] && [ -r "$parent/serial" ] || refuse "A USB serial is required."
+serial=$($b cat "$parent/serial")
+case "$serial" in ''|*[!a-zA-Z0-9_.-]*) refuse "Unsupported USB serial.";; esac
+[ "${#serial}" -le 128 ] || refuse "Unsupported USB serial."
+[ "$($b cat "$found/queue/logical_block_size")" = 512 ] || refuse "512-byte sectors required."
+[ "$($b cat "$found/queue/write_cache")" = "write through" ] || refuse "Write-back cache reported."
+sectors=$($b cat "$found/size")
+[ "$sectors" -ge 786432 ] || refuse "Test disk too small."
+$b sed -i -e "s/DEMO_SERIAL/$serial/" -e "s/DEMO_SECTORS/$sectors/" /etc/usb-root.json
+say "Test media located. Verifying the root and home filesystems."

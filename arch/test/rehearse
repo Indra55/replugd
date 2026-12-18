@@ -1,0 +1,20 @@
+#!/usr/bin/busybox sh
+set -eu
+[ "$$" = 1 ]
+b=/usr/bin/busybox
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs tmpfs /run
+modprobe usb_storage
+while [ ! -b /dev/sda ]; do $b sleep 0.1; done
+if /spare /dev/sda; then exit 1; fi
+if $b grep -qw wrong=1 /proc/cmdline; then
+    if /spare; then exit 1; fi
+else
+    /spare
+fi
+[ ! -e /sys/block/dm-0 ]
+[ ! -e /sys/block/dm-1 ]
+echo PROBE_CLEAN
+$b poweroff -f

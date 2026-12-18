@@ -1,0 +1,54 @@
+#!/usr/bin/busybox sh
+set -eu
+. /messages
+$b grep -qw usbroot_demo=1 /proc/cmdline
+trap 'say "STOP    Test incomplete. Leave the stick connected. No pass recorded."' EXIT
+systemctl is-active --quiet usb-root.service
+[ "$(replugd status)" = online ]
+$b grep -q ' / .* - ext4 ' /proc/self/mountinfo
+mount -o remount,rw /
+mount /dev/mapper/usbroot-home /home
+cg=/sys/fs/cgroup/user.slice
+$b mkdir -p "$cg"
+$b sh -ec '
+    echo $$ > /sys/fs/cgroup/user.slice/cgroup.procs
+    while true; do
+        echo x >> /run/tick
+        /usr/bin/busybox sleep 0.1
+    done
+' &
+while [ ! -s /run/tick ]; do $b sleep 0.1; done
+
+# Keep both descriptors across removal. A fresh random block makes stale data
+# from a previous boot fail the direct readback.
+dd if=/dev/urandom of=/run/expected bs=4096 count=1 status=none
+exec 3>/root.test 4>/home/home.test
+$b sync
+say ""
+say "USB ROOT TEST    Arch Linux"
+say "1/2    Unplug ONLY the test USB stick now. Wait for the next prompt."
+until $b grep -qx "frozen 1" "$cg/cgroup.events"; do $b sleep 0.1; done
+tick=$($b wc -c < /run/tick)
+$b sleep 1
+[ "$tick" = "$($b wc -c < /run/tick)" ]
+say "Session paused. Heartbeat stopped."
+say "2/2    Plug the same test stick back into the same port now."
+$b cat /run/expected >&3
+$b cat /run/expected >&4
+exec 3>&- 4>&-
+$b sync
+while [ "$tick" = "$($b wc -c < /run/tick)" ]; do $b sleep 0.1; done
+[ "$(replugd status)" = online ]
+say "Session resumed. Checking both filesystems."
+expected=$($b sha256sum < /run/expected)
+for record in /root.test /home/home.test; do
+    dd if="$record" of=/run/result iflag=direct bs=4096 count=1 status=none
+    [ "$($b sha256sum < /run/result)" = "$expected" ]
+done
+umount /home
+mount -o remount,ro /
+trap - EXIT
+say "PASS    Session resumed and both files matched."
+say "Powering off in 15 seconds. Leave the stick connected until power is off."
+$b sleep 15
+$b poweroff -f

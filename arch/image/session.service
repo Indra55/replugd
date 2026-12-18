@@ -1,0 +1,10 @@
+[Unit]
+Description=USB root recovery test session
+DefaultDependencies=no
+Wants=systemd-udevd.service
+After=systemd-udevd.service
+ConditionKernelCommandLine=usbroot_demo=1
+[Service]
+ExecStart=/session
+StandardOutput=kmsg
+StandardError=kmsg

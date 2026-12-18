@@ -1,0 +1,16 @@
+/target/
+/.tools/
+/dist/
+
+# Local enrollment, boot files and test output
+usb-root.json
+99-usb-root.rules
+custom.cfg
+last-trial
+*.log
+*.img
+*.raw
+*.efi
+*.EFI
+*.ppm
+.env

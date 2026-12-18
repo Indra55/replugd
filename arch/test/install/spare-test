@@ -1,0 +1,8 @@
+#!/usr/bin/bash
+build() {
+    map add_module dm_mod dm_multipath dm_round_robin usb_storage
+    add_binary /usr/lib/initcpio/busybox /usr/bin/busybox
+    map add_binary bash dmsetup grep dd sha256sum sleep readlink mktemp stat cmp rm rmdir
+    add_file "$FIXTURE/../spare" /spare 755
+    add_file "$FIXTURE/rehearse" /rehearse 755
+}

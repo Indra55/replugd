@@ -1,0 +1,67 @@
+#!/usr/bin/bash
+# Assemble a disposable, standalone UEFI disk. No block devices or mounts.
+set -euo pipefail
+(( EUID != 0 && $# == 0 ))
+cd "$(dirname "$0")/../.."
+repo=$PWD
+export DEMO=$repo/arch/image
+[[ ! -f /etc/fstab.initramfs ]] || { echo 'Refusing to include host fstab.' >&2; exit 1; }
+./arch/build
+work=$(mktemp -d "$repo/target/demo.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+export USBROOT_PREFIX=$work/stage
+export MKINITCPIO_INSTALL="$USBROOT_PREFIX/usr/lib/initcpio/install:$DEMO/install:/usr/lib/initcpio/install"
+mkdir -p stage/etc/udev/rules.d tree
+tar -xf "$repo/dist/replugd-arch-x86_64.tar.gz" -C stage
+guid=$(uuidgen)
+root_id=$(uuidgen)
+home_id=$(uuidgen)
+echo "$guid" >stage/etc/demo-guid
+cat > stage/etc/usb-root.json <<PROFILE
+{
+ "serial":"DEMO_SERIAL", "gpt":"$guid", "sectors":DEMO_SECTORS,
+ "volumes":[
+  {"name":"root","number":2,"start":198656,"sectors":393216,"uuid":"$root_id"},
+  {"name":"home","number":3,"start":591872,"sectors":192512,"uuid":"$home_id"}
+ ]
+}
+PROFILE
+# Isolate raw disks in the appliance. Only mapper devices are mounted.
+echo 'SUBSYSTEM=="block", KERNEL=="sd*", ENV{SYSTEMD_READY}="0", ENV{UDISKS_IGNORE}="1"' > stage/etc/udev/rules.d/99-usb-root.rules
+sed -i '/^ExecStart=/i ExecStartPre=/enroll' stage/usr/lib/systemd/system/usb-root.service
+echo 'HOOKS=(systemd usb-root usb-demo)' > config
+echo 'console=tty0 quiet loglevel=3 systemd.show_status=false systemd.gpt_auto=no noresume usbroot_demo=1 usbroot=1 root=/dev/mapper/usbroot-root rootfstype=ext4 rw systemd.unit=usb-demo.service' > args
+mkinitcpio --nopost --no-ukify -c "$work/config" -d "$work/tree" --cmdline "$work/args" -U "$work/BOOTX64.EFI"
+# Build a minimal systemd root from the same Arch files as the initrd.
+rm -f tree/etc/initrd-release tree/init tree/enroll tree/etc/usb-root.json
+ln -s /usr/lib/systemd/systemd tree/usr/bin/init
+mkdir -p tree/home tree/root
+uuidgen | tr -d '-' > tree/etc/machine-id
+truncate -s 96M esp
+mkfs.fat -F 32 -n USBTEST esp
+export PATH="$repo/.tools/usr/bin:$PATH"
+mmd -i esp ::/EFI ::/EFI/BOOT
+mcopy -i esp BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+truncate -s 192M root.fs
+truncate -s 94M home.fs
+tar -C tree --owner=0 --group=0 -cf root.tar .
+mke2fs -q -F -t ext4 -b 4096 -U "$root_id" -L TESTROOT -d root.tar root.fs
+mke2fs -q -F -t ext4 -b 4096 -U "$home_id" -L TESTHOME home.fs
+e2fsck -fn root.fs
+e2fsck -fn home.fs
+truncate -s 384M usb-root-test.img
+sfdisk --no-reread --no-tell-kernel usb-root-test.img <<TABLE
+label: gpt
+label-id: $guid
+start=2048, size=196608, type=U
+start=198656, size=393216, type=L
+start=591872, size=192512, type=L
+TABLE
+dd if=esp of=usb-root-test.img bs=1M seek=1 conv=notrunc,sparse status=none
+dd if=root.fs of=usb-root-test.img bs=1M seek=97 conv=notrunc,sparse status=none
+dd if=home.fs of=usb-root-test.img bs=1M seek=289 conv=notrunc,sparse status=none
+sfdisk --verify usb-root-test.img
+sha256sum usb-root-test.img >usb-root-test.img.sha256
+mv -T usb-root-test.img "$repo/dist/usb-root-test.img"
+mv -T usb-root-test.img.sha256 "$repo/dist/usb-root-test.img.sha256"

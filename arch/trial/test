@@ -1,0 +1,84 @@
+#!/usr/bin/bash
+# Rehearse the exact initramfs and physical partition offsets with synthetic data.
+set -euo pipefail
+umask 077
+(( EUID != 0 && $# == 0 ))
+cd "$(dirname "$0")/../.."
+repo=$PWD
+source arch/test/qemu.sh
+stage=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/usb-root/last-trial")
+(cd "$stage" && sha256sum -c sums)
+# Invalidate earlier success before starting another rehearsal.
+: >"$stage/tested"
+profile=$stage/stage/etc/usb-root.json
+kernel=/usr/lib/modules/$(uname -r)/vmlinuz
+work=$(mktemp -d /tmp/usbtrial.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+mkdir tree
+cat >config <<'CONF'
+HOOKS=(base systemd)
+BINARIES=(/usr/bin/fsck /usr/bin/e2fsck /usr/bin/fsck.ext4 /usr/bin/fsck.fat /usr/bin/fsck.vfat)
+MODULES=(vfat nls_iso8859-1)
+CONF
+mkinitcpio --nopost -d "$work/tree" -c "$work/config"
+rm -f tree/etc/initrd-release tree/init
+ln -sf /usr/lib/systemd/systemd tree/usr/bin/init
+mkdir -p tree/{root,boot,home}
+uuidgen | tr -d '-' >tree/etc/machine-id
+# A synthetic swap entry must stay inactive on the trial boot.
+swap_id=$(uuidgen)
+echo "UUID=$swap_id none swap defaults 0 0" >tree/etc/fstab
+install -m755 "$repo/arch/trial/session" tree/probe
+sed 's/^Wants=.*/Requires=systemd-udevd.service local-fs.target boot-efi.mount/;s/^After=.*/After=systemd-udevd.service local-fs.target boot-efi.mount/' "$repo/arch/test/probe.service" > tree/usr/lib/systemd/system/probe.service
+tar --owner=0 --group=0 -cf tree.tar -C tree .
+truncate -s "$(($(jq .sectors "$profile") * 512))" disk.raw
+{
+    echo 'label: gpt'
+    echo "label-id: $(jq -r .gpt "$profile")"
+    jq -r '.volumes | sort_by(.number)[] | "disk.raw\(.number) : start=\(.start), size=\(.sectors), type=\(if .name == "efi" then "U" else "L" end)"' "$profile"
+} | sfdisk --no-reread --no-tell-kernel disk.raw >/dev/null
+# Let sfdisk find a free slot between the enrolled partitions.
+echo 'size=32MiB, type=S' | sfdisk --append --no-reread --no-tell-kernel disk.raw >/dev/null
+swap_start=$(sfdisk --json disk.raw | jq -er '
+    .partitiontable.partitions[] | select(.type == "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F") | .start')
+truncate -s 32M swap.fs
+mkswap -U "$swap_id" swap.fs >/dev/null
+dd if=swap.fs of=disk.raw bs=1M seek="$((swap_start*512))B" conv=notrunc,sparse status=none
+
+while read -r name id start sectors; do
+    size=64
+    if [[ $name == root ]]; then size=192; fi
+    (( sectors >= size * 2048 )) || { echo "Insufficient space for $name fixture" >&2; exit 1; }
+    truncate -s "${size}M" "$name.fs"
+    case $name in
+        root) mke2fs -Fqt ext4 -U "$id" -d tree.tar root.fs ;;
+        efi) mkfs.fat -F32 -i "${id/-/}" efi.fs ;;
+        *) mke2fs -Fqt ext4 -U "$id" "$name.fs" ;;
+    esac
+    dd if="$name.fs" of=disk.raw bs=1M seek="$((start*512))B" conv=notrunc,sparse status=none
+done < <(jq -r '.volumes[]|[.name,.uuid,.start,.sectors]|@tsv' "$profile")
+stick="usb-storage,id=stick,drive=media,serial=$(jq -r .serial "$profile"),write-cache=off"
+log="$stage/serial.log"
+: >"$log"
+{
+    # Attach before starting the CPUs to keep the serial out of process arguments.
+    echo "device_add $stick"
+    echo cont
+    wait_for "$log" TRIAL_READY
+    echo 'device_del stick'
+    wait_for "$log" TRIAL_PAUSED
+    sleep 5
+    echo "device_add $stick"
+} | timeout 135 "${qemu[@]}" -m 1536M -serial "file:$log" \
+    -kernel "$kernel" -initrd "$stage/initramfs-linux-usbroot.img" \
+    -append "$(cat "$stage/args") console=ttyS0 panic=1 systemd.log_target=console systemd.unit=probe.service" \
+    -S >monitor.log
+grep '^TRIAL' "$log"
+grep -q TRIAL_PASSED "$log"
+if grep -Eq 'EXT4-fs error|Aborting journal|Buffer I/O error on dev dm-|FAT-fs .*error' "$log"; then exit 1; fi
+while read -r name start; do
+    dd if=disk.raw of=after.fs bs=1M skip="$((start*512))B" count="$(stat -c %s "$name.fs")B" status=none
+    if [[ $name == efi ]]; then fsck.fat -n after.fs; else e2fsck -fn after.fs; fi
+done < <(jq -r '.volumes[]|[.name,.start]|@tsv' "$profile")
+(cd "$stage" && sha256sum -c sums && sha256sum sums > tested)

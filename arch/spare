@@ -1,0 +1,170 @@
+#!/usr/bin/bash -p
+# Read-only physical path probe. Never accept a device path from the caller.
+set -euo pipefail
+export PATH=/usr/bin LC_ALL=C
+umask 077
+shopt -s nullglob
+
+stop() { echo "STOP. $*" >&2; exit 1; }
+dm() { dmsetup --noudevsync --noudevrules "$@"; }
+node() {
+    local d
+    for d in /sys/block/dm-*; do
+        if [[ -r $d/dm/name && $(<"$d/dm/name") == "$1" ]]; then
+            [[ $(<"$d/ro") == 1 ]] || stop "Map is writable."
+            echo "/dev/${d##*/}"
+            return
+        fi
+    done
+    stop "Missing map $1."
+}
+usb_parent() {
+    local p
+    p=$(readlink -f "$1") || return 1
+    while [[ $p == /sys/* ]]; do
+        if [[ -r $p/idVendor && -r $p/idProduct ]]; then echo "$p"; return; fi
+        p=${p%/*}
+    done
+    return 1
+}
+# Protect every pre-existing disk lifetime and USB port, including the boot drive.
+declare -A protected=()
+for d in /sys/block/sd*; do
+    protected["seq-$(<"$d/diskseq")"]=1
+    if port=$(usb_parent "$d"); then protected["$port"]=1; fi
+done
+if [[ $# == 1 && $1 == --check ]]; then
+    for tool in dmsetup modprobe dd sha256sum readlink stat sleep mktemp cmp; do
+        command -v "$tool" >/dev/null || stop "Missing $tool."
+    done
+    modprobe -n dm_multipath
+    modprobe -n dm_round_robin
+    echo "Preflight passed. Existing disks excluded. No disk opened."
+    exit
+fi
+(( $# == 0 && EUID == 0 )) || stop "Start with the spare disconnected. Run sudo ./arch/spare without device arguments."
+
+# Check the whole disk and all partitions. The kernel also claims the backing
+# device while the linear table is loaded. Reject any existing consumer.
+idle() {
+    local part dev source holders mounted
+    for part in "$1" "$1"/"${1##*/}"[0-9]*; do
+        dev=$(<"$part/dev")
+        holders=("$part"/holders/*)
+        (( ${#holders[@]} == 0 )) || stop "Spare has a device-mapper or RAID holder."
+        while read -r _ _ mounted _; do
+            [[ $mounted != "$dev" ]] ||
+                stop "Spare is mounted. Disable automount and safely eject it before retrying."
+        done < /proc/self/mountinfo
+        while read -r source _; do
+            [[ $source != "/dev/${part##*/}" ]] || stop "Spare has active swap."
+        done < /proc/swaps
+    done
+}
+
+discover() {
+    local deadline=$((SECONDS+120)) d port seq
+    while (( SECONDS < deadline )); do
+        disk=
+        for d in /sys/block/sd*; do
+            [[ -r $d/diskseq ]] || continue
+            seq=$(<"$d/diskseq")
+            [[ ! -v protected[seq-$seq] ]] || continue
+            port=$(usb_parent "$d") || continue
+            [[ ! -v protected[$port] ]] || continue
+            [[ -z $disk ]] || stop "Multiple new USB disks."
+            disk=$d usb=$port generation=$seq
+        done
+        if [[ -n $disk && -b /dev/${disk##*/} ]]; then
+            sleep 2
+            present || stop "USB connection unstable."
+            idle "$disk"
+            [[ -s $usb/serial && -n $(<"$usb/serial") ]] || stop "Spare needs a USB serial."
+            [[ $(<"$disk/queue/logical_block_size") == 512 && $(<"$disk/size") -ge 16384 ]] ||
+                stop "Expected 512-byte sectors and at least 8 MiB."
+            identity="$usb:$(<"$usb/idVendor"):$(<"$usb/idProduct"):$(<"$usb/serial"):$(<"$disk/size")"
+            return
+        fi
+        sleep 0.2
+    done
+    stop "No eligible new spare within two minutes."
+}
+present() { [[ -r $disk/diskseq && $(<"$disk/diskseq") == "$generation" ]]; }
+sample() {
+    dd if="/dev/${disk##*/}" bs=4096 count=16 iflag=direct status=none | sha256sum
+}
+link=usbprobe-link-$$
+map=usbprobe-read-$$
+work=$(mktemp -d /run/usbprobe.XXXXXXXX)
+have_link=0 have_map=0 reader=
+cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM HUP
+    set +e
+    exec 8<&-
+    if (( have_map )); then
+        dm message "$map" 0 fail_if_no_path
+        if [[ -n $reader ]]; then wait "$reader" 2>/dev/null; fi
+        dm remove --retry "$map" || rc=1
+    fi
+    if (( have_link )); then dm remove --retry "$link" || rc=1; fi
+    rm -f -- "$work/before" "$work/after"
+    rmdir "$work"
+    if (( rc == 0 )); then echo "PASS. Read resumed with identical bytes. Temporary maps removed."; fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+echo "1/3  Connect ONE disposable USB spare now. Keep all other devices connected."
+discover
+original=$identity
+signature=$(sample)
+present || stop "Spare disappeared."
+modprobe dm_multipath
+modprobe dm_round_robin
+# Only a single 4 KiB window 2 MiB into the disk is exposed, read-only at both layers.
+dm create "$link" --readonly --table "0 8 linear $(<"$disk/dev") 4096"
+have_link=1
+present || stop "Spare changed during setup."
+path=$(node "$link")
+dm create "$map" --readonly --table "0 8 multipath 2 queue_mode bio 0 1 1 round-robin 0 1 1 $path 1"
+have_map=1
+device=$(node "$map")
+dd if="$device" of="$work/before" bs=4096 count=1 iflag=direct status=none
+[[ $(stat -c %s "$work/before") == 4096 ]] || stop "Short read."
+exec 8<"$device"
+present || stop "Spare disappeared before the test."
+dm message "$map" 0 queue_if_no_path
+printf '2/3  Unplug ONLY the spare you just inserted (%q, %s MiB). Keep your boot drive connected.\n' \
+    "$(<"$disk/device/model")" "$(( $(<"$disk/size") / 2048 ))"
+deadline=$((SECONDS+120))
+while present; do
+    (( SECONDS < deadline )) || stop "No removal detected."
+    sleep 0.1
+done
+old=$generation
+dd of="$work/after" bs=4096 count=1 iflag=direct status=none <&8 &
+reader=$!
+sleep 1
+kill -0 "$reader" 2>/dev/null || stop "Read did not block."
+echo "3/3  Plug the same spare back into the same port now."
+discover
+[[ $generation != "$old" && $identity == "$original" ]] || stop "Wrong spare or port."
+returned=$(sample)
+[[ $returned == "$signature" ]] || stop "Spare contents changed."
+dm reload "$link" --readonly --table "0 8 linear $(<"$disk/dev") 4096"
+present || stop "Spare changed during verification."
+dm suspend --noflush "$link"
+dm resume "$link"
+kill -0 "$reader" 2>/dev/null || stop "Read finished before reinstatement."
+dm message "$map" 0 reinstate_path "$path"
+deadline=$((SECONDS+15))
+while kill -0 "$reader" 2>/dev/null; do
+    (( SECONDS < deadline )) || stop "Read failed to resume."
+    sleep 0.1
+done
+wait "$reader"
+reader=
+cmp "$work/before" "$work/after" || stop "Read mismatch."
+present || stop "Spare disconnected again."

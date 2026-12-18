@@ -1,0 +1,50 @@
+#!/usr/bin/busybox sh
+set -eu
+[ "$$" = 1 ]
+b=/usr/bin/busybox
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+$b grep -qw usbroot_fixture=1 /proc/cmdline
+$b grep -q QEMU /sys/class/dmi/id/sys_vendor
+modprobe usb_storage
+while [ ! -b /dev/sda ]; do $b sleep 0.1; done
+[ "$($b cat /sys/block/sda/size)" = 524288 ]
+disk=$($b readlink -f /sys/block/sda)
+while [ "$disk" != /sys ] && [ ! -e "$disk/idVendor" ]; do disk=${disk%/*}; done
+[ "$($b cat "$disk/serial")" = LAB0001 ]
+if $b grep -qw verify=1 /proc/cmdline; then
+    e2fsck -fn /dev/sda1
+    e2fsck -fn /dev/sda2
+    mount -o ro /dev/sda1 /sysroot
+    mount -o ro /dev/sda2 /sysroot/home
+    for f in /sysroot/record /sysroot/home/record; do
+        [ "$($b cat "$f")" = "before
+after" ]
+    done
+    echo FIXTURE_VERIFIED
+else
+    cmp -n 268435456 /dev/sda /dev/zero
+    sfdisk /dev/sda <<'TABLE'
+label: gpt
+label-id: 12345678-1111-2222-3333-444444444444
+start=2048, size=393216
+start=395264, size=126976
+TABLE
+    mke2fs -q -t ext4 -U 11223344-1111-2222-3333-444444444444 /dev/sda1
+    mke2fs -q -t ext4 -U 55667788-1111-2222-3333-444444444444 /dev/sda2
+    mount /dev/sda1 /sysroot
+    cd /sysroot
+    $b mkdir dev sys proc run tmp home root var
+    $b cp -a /usr /etc /bin /sbin /lib /lib64 .
+    $b rm -f etc/initrd-release
+    $b ln -sf /usr/lib/systemd/systemd usr/bin/init
+    $b cp /probe .
+    echo 123456781234123412341234567890ab > etc/machine-id
+    echo ID=arch > etc/os-release
+    cd /
+    umount /sysroot
+    $b sync
+    echo FIXTURE_PREPARED
+fi
+$b poweroff -f

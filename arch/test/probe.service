@@ -1,0 +1,8 @@
+[Unit]
+DefaultDependencies=no
+Wants=systemd-udevd.service
+After=systemd-udevd.service
+[Service]
+ExecStart=/probe
+StandardOutput=file:/dev/ttyS0
+StandardError=inherit

@@ -1,0 +1,9 @@
+#!/usr/bin/bash
+build() {
+    add_binary /usr/lib/initcpio/busybox /usr/bin/busybox
+    add_binary cmp
+    map add_binary sfdisk mke2fs e2fsck
+    add_file "$FIXTURE/prepare" /prepare 755
+    add_file "$FIXTURE/probe" /probe 755
+    add_file "$FIXTURE/probe.service" /usr/lib/systemd/system/probe.service 644
+}

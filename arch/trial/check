@@ -1,0 +1,47 @@
+#!/usr/bin/bash
+# Read-only inspection after booting the trial entry. Never inject a fault.
+set -euo pipefail
+stop() { echo "STOP. Leave the SSD connected. $*" >&2; exit 1; }
+for flag in usbroot=1 usbroot.trial=1 fstab=no noresume systemd.gpt_auto=no systemd.swap=no root=/dev/mapper/usbroot-root; do
+    [[ " $(</proc/cmdline) " == *" $flag "* ]] || stop "Missing boot flag $flag."
+done
+systemctl is-active --quiet usb-root.service || stop "Cannot confirm the recovery service is active."
+[[ -e /run/udev/rules.d/99-usb-root.rules ]] || stop "Device rules missing."
+[[ $(</sys/fs/cgroup/user.slice/cgroup.freeze) == 0 ]] || stop "Unexpected session freezer state."
+while read -r device _; do
+    [[ $device == Filename || $device == /dev/zram* ]] || stop "Disk-backed swap on $device."
+done </proc/swaps
+for item in root:/ home:/home boot:/boot efi:/boot/efi; do
+    name=${item%:*}
+    point=${item#*:}
+    # Column-aligned output can pad the minor number with spaces.
+    id=$(findmnt -rn -o MAJ:MIN --mountpoint "$point") || stop "$point missing."
+    sys=/sys/dev/block/$id
+    [[ -r $sys/dm/name && $(<"$sys/dm/name") == "usbroot-$name" ]] || stop "$point is unprotected."
+    [[ ,$(findmnt -rn -o OPTIONS --mountpoint "$point"), == *,rw,* ]] || stop "$point is read-only."
+    [[ $(<"$sys/dm/suspended") == 0 ]] || stop "$point is suspended."
+    for layer in disk link; do
+        slaves=("$sys"/slaves/*)
+        [[ ${#slaves[@]} == 1 && -r ${slaves[0]}/dm/name && $(<"${slaves[0]}/dm/name") == "usbroot-$layer" ]] ||
+            stop "Unexpected path under $point."
+        sys=${slaves[0]}
+        [[ $(<"$sys/dm/suspended") == 0 ]] || stop "Suspended path under $point."
+    done
+    echo "$point mapped through usbroot-$name"
+done
+physical=("$sys"/slaves/*)
+[[ ${#physical[@]} == 1 && -r ${physical[0]}/queue/write_cache && $(<"${physical[0]}/queue/write_cache") == 'write through' ]] ||
+    stop "Missing backing disk or unexpected cache policy."
+if (( EUID == 0 )); then
+    [[ $(</run/usb-root/state) == online ]] || stop "Recovery daemon is waiting."
+    path=$(<"$sys/dev")
+    table=$(dmsetup table usbroot-disk)
+    status=$(dmsetup status usbroot-disk)
+    [[ " $table " == *" multipath "* && " $table " == *" queue_if_no_path "* ]] ||
+        stop "Missing multipath queueing."
+    [[ " $status " == *" $path A "* ]] || stop "Backing path is not active."
+else
+    echo 'Mount checks passed. Run with sudo for daemon state and multipath status.'
+    exit 0
+fi
+echo 'Boot checks passed. This does not establish hardware durability.'

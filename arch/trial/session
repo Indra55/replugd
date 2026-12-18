@@ -1,0 +1,45 @@
+#!/usr/bin/busybox sh
+set -eu
+b=/usr/bin/busybox
+systemctl is-active --quiet usb-root.service
+[ "$($b cat /run/usb-root/state)" = online ]
+[ "$($b wc -l < /proc/swaps)" = 1 ]
+for item in root:/ home:/home boot:/boot efi:/boot/efi; do
+    name=${item%:*}
+    point=${item#*:}
+    dev=$($b readlink -f "/dev/mapper/usbroot-$name")
+    id=$($b cat "/sys/block/${dev##*/}/dev")
+    $b grep -Fq " $id / $point " /proc/self/mountinfo
+    echo "TRIAL mapped $point"
+done
+cg=/sys/fs/cgroup/user.slice
+$b mkdir -p "$cg"
+$b sh -ec '
+    echo $$ > /sys/fs/cgroup/user.slice/cgroup.procs
+    while true; do echo x >>/run/tick; /usr/bin/busybox sleep 0.1; done
+' &
+while [ ! -s /run/tick ]; do $b sleep 0.1; done
+exec 3>/trial-data 4>/home/trial-data 5>/boot/trial-data 6>/boot/efi/trial-data
+for fd in 3 4 5 6; do echo before >&"$fd"; done
+$b sync
+echo TRIAL_READY
+until $b grep -qx 'frozen 1' "$cg/cgroup.events"; do $b sleep 0.1; done
+tick=$($b wc -c </run/tick)
+$b sleep 0.5
+[ "$tick" = "$($b wc -c </run/tick)" ]
+echo TRIAL_PAUSED
+for fd in 3 4 5 6; do echo after >&"$fd"; done
+exec 3>&- 4>&- 5>&- 6>&-
+$b sync
+while [ "$tick" = "$($b wc -c </run/tick)" ]; do $b sleep 0.1; done
+[ "$($b cat /run/usb-root/state)" = online ]
+for p in / /home /boot /boot/efi; do
+    [ "$($b cat "$p/trial-data")" = "before
+after" ]
+done
+umount /boot/efi
+umount /boot
+umount /home
+mount -o remount,ro /
+echo TRIAL_PASSED
+$b poweroff -f

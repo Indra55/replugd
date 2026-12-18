@@ -1,0 +1,19 @@
+[Unit]
+Description=Keep USB root available across temporary disconnects
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+ConditionKernelCommandLine=usbroot=1
+After=systemd-modules-load.service systemd-udevd.service
+Before=initrd-root-device.target
+IgnoreOnIsolate=yes
+RefuseManualStop=yes
+SurviveFinalKillSignal=yes
+
+[Service]
+Type=exec
+PrivateMounts=yes
+MountFlags=private
+ExecStart=/usr/bin/replugd watch
+OOMScoreAdjust=-1000
+StandardOutput=null
+StandardError=kmsg

@@ -1,0 +1,66 @@
+#!/usr/bin/bash
+# Boot the delivered image through UEFI, never with direct kernel injection.
+set -euo pipefail
+(( EUID != 0 && $# <= 1 ))
+case ${1:-} in ''|--large|--reject-cache) ;; *) exit 2 ;; esac
+cd "$(dirname "$0")/../.."
+repo=$PWD
+(cd dist && sha256sum -c usb-root-test.img.sha256)
+work=$(mktemp -d /tmp/usb-boot.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+cp --sparse=always dist/usb-root-test.img "$work/disk.raw"
+source arch/test/qemu.sh
+bios=/usr/share/edk2/x64/OVMF.4m.fd
+if [[ -f .tools$bios ]]; then bios=$repo/.tools$bios; fi
+cd "$work"
+mode=${1:-}
+cache=off
+if [[ $mode == --large ]]; then truncate -s 16G disk.raw; fi
+if [[ $mode == --reject-cache ]]; then cache=on; fi
+stick=usb-storage,id=stick,drive=media,serial=TRIAL98765,write-cache=$cache
+log=serial.log
+{
+    if [[ $mode == --reject-cache ]]; then
+        wait_for "$log" 'STOP    Write-back cache reported' STOP
+        exit 0
+    fi
+    wait_for "$log" '1/2    Unplug' STOP
+    echo 'device_del stick'
+    wait_for "$log" '2/2    Plug' STOP
+    sleep 5
+    echo "device_add $stick"
+    wait_for "$log" 'PASS    Session resumed' STOP
+} | timeout 150 "${qemu[@]}" -m 1024M -serial "file:$log" -bios "$bios" -device VGA \
+    -device "$stick" >monitor.log
+tail -12 serial.log
+dd if=disk.raw of=esp.fs bs=1M skip=1 count=96 status=none
+fsck.fat -n esp.fs
+if [[ $mode == --reject-cache ]]; then
+    # The EFI stub writes its own seed material before Linux even starts.
+    export PATH="$repo/.tools/usr/bin:$PATH"
+    cmp --bytes=1M disk.raw "$repo/dist/usb-root-test.img"
+    cmp --ignore-initial=97M disk.raw "$repo/dist/usb-root-test.img"
+    mcopy -i "$repo/dist/usb-root-test.img@@1M" ::/EFI/BOOT/BOOTX64.EFI original.efi
+    mcopy -i esp.fs ::/EFI/BOOT/BOOTX64.EFI booted.efi
+    cmp original.efi booted.efi
+    mdir -b -a -/ -i esp.fs ::/ > files
+    while IFS= read -r path; do
+        case "$path" in
+            ::/EFI/|::/EFI/BOOT/|::/EFI/BOOT/BOOTX64.EFI|::/loader/) ;;
+            ::/loader/random-seed|::/loader/boot-secret-mixin)
+                [[ $(mtype -i esp.fs "$path" | wc -c) == 32 ]] ;;
+            *) echo "Unexpected EFI entry $path" >&2; exit 1 ;;
+        esac
+    done < files
+    echo 'Cache rejected. Partition tables, EFI executable, root and home unchanged.'
+    exit
+fi
+dd if=disk.raw of=root.fs bs=1M skip=97 count=192 status=none
+dd if=disk.raw of=home.fs bs=1M skip=289 count=94 status=none
+e2fsck -fn root.fs
+e2fsck -fn home.fs
+debugfs -R 'dump /root.test root.data' root.fs
+debugfs -R 'dump /home.test home.data' home.fs
+[[ $(stat -c %s root.data) == 4096 ]]
+cmp root.data home.data
+echo 'Verified matching records after offline filesystem checks.'

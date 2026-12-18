@@ -1,0 +1,324 @@
+//! Enrollment is read-only. Reconnection uses sysfs and on-disk identifiers,
+//! independent of udev's database and /dev/sdX names.
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub serial: String,
+    pub gpt: String,
+    pub sectors: u64,
+    pub volumes: Vec<Volume>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Volume {
+    pub name: String,
+    number: u32,
+    pub start: u64,
+    pub sectors: u64,
+    uuid: String,
+}
+
+fn value(path: impl AsRef<Path>) -> Result<String> {
+    Ok(fs::read_to_string(path.as_ref())
+        .with_context(|| format!("reading {}", path.as_ref().display()))?
+        .trim()
+        .to_string())
+}
+
+fn usb_serial(disk: &Path) -> Result<String> {
+    for parent in disk.canonicalize()?.ancestors() {
+        if parent.join("idVendor").is_file() && parent.join("idProduct").is_file() {
+            return value(parent.join("serial"));
+        }
+    }
+    bail!("expected a USB disk with an enclosure serial")
+}
+
+fn property(dev: &str, key: &str) -> Result<String> {
+    let prefix = format!("E:{key}=");
+    value(format!("/run/udev/data/b{dev}"))?
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+        .with_context(|| format!("missing udev {key} for {dev}"))
+}
+
+fn guid(mut id: [u8; 16], gpt: bool) -> String {
+    if gpt {
+        id[..4].reverse();
+        id[4..6].reverse();
+        id[6..8].reverse();
+    }
+    let mut result = String::new();
+    for (i, byte) in id.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            result.push('-');
+        }
+        result.push_str(&format!("{byte:02x}"));
+    }
+    result
+}
+
+fn valid_guid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+        && s != "00000000-0000-0000-0000-000000000000"
+}
+
+impl Profile {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.serial.is_empty()
+                && self.serial.len() <= 128
+                && self
+                    .serial
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
+            "missing or unsupported USB serial"
+        );
+        ensure!(
+            valid_guid(&self.gpt) && self.sectors <= u64::MAX / 512,
+            "invalid GPT identifier or capacity"
+        );
+        let mut names = HashSet::new();
+        let mut numbers = HashSet::new();
+        let mut ids = HashSet::new();
+        for (i, v) in self.volumes.iter().enumerate() {
+            ensure!(
+                matches!(v.name.as_str(), "root" | "home" | "boot" | "efi")
+                    && names.insert(&v.name)
+                    && numbers.insert(v.number)
+                    && v.number > 0,
+                "invalid or duplicate volume"
+            );
+            let end = v
+                .start
+                .checked_add(v.sectors)
+                .context("partition overflow")?;
+            ensure!(
+                v.start >= 34 && v.sectors >= 2048 && end <= self.sectors.saturating_sub(33),
+                "invalid partition range"
+            );
+            ensure!(
+                self.volumes[..i]
+                    .iter()
+                    .all(|p| end <= p.start || v.start >= p.start + p.sectors),
+                "partitions overlap"
+            );
+            let valid = if v.name == "efi" {
+                v.uuid.len() == 9
+                    && v.uuid.bytes().enumerate().all(|(i, c)| {
+                        if i == 4 {
+                            c == b'-'
+                        } else {
+                            c.is_ascii_hexdigit()
+                        }
+                    })
+            } else {
+                valid_guid(&v.uuid)
+            };
+            ensure!(
+                valid && ids.insert(v.uuid.to_lowercase()),
+                "invalid or duplicate filesystem ID"
+            );
+        }
+        ensure!(
+            self.volumes.iter().any(|v| v.name == "root"),
+            "no root volume"
+        );
+        Ok(())
+    }
+
+    pub fn discover() -> Result<(Self, PathBuf)> {
+        let info = fs::read_to_string("/proc/self/mountinfo")?;
+        let mut volumes = Vec::new();
+        let mut parent = None;
+        for (mount, name) in [
+            ("/", "root"),
+            ("/home", "home"),
+            ("/boot", "boot"),
+            ("/boot/efi", "efi"),
+        ] {
+            let Some(dev) = info
+                .lines()
+                .find(|s| s.split_whitespace().nth(4) == Some(mount))
+                .and_then(|s| s.split_whitespace().nth(2))
+            else {
+                continue;
+            };
+            let part = fs::canonicalize(format!("/sys/dev/block/{dev}"))?;
+            let disk = part.parent().context("no parent disk")?;
+            ensure!(
+                parent.get_or_insert(disk.to_path_buf()) == disk,
+                "{mount} is on a different disk"
+            );
+            ensure!(
+                property(dev, "ID_FS_TYPE")? == if name == "efi" { "vfat" } else { "ext4" },
+                "unsupported filesystem at {mount}"
+            );
+            volumes.push(Volume {
+                name: name.into(),
+                number: value(part.join("partition"))?.parse()?,
+                start: value(part.join("start"))?.parse()?,
+                sectors: value(part.join("size"))?.parse()?,
+                uuid: property(dev, "ID_FS_UUID")?,
+            });
+        }
+        let disk = parent.context("no root partition")?;
+        let dev = value(disk.join("dev"))?;
+        ensure!(
+            property(&dev, "ID_PART_TABLE_TYPE")? == "gpt"
+                && value(disk.join("queue/logical_block_size"))? == "512",
+            "requires GPT and 512-byte logical sectors"
+        );
+        let profile = Self {
+            serial: usb_serial(&disk)?,
+            gpt: property(&dev, "ID_PART_TABLE_UUID")?,
+            sectors: value(disk.join("size"))?.parse()?,
+            volumes,
+        };
+        profile.validate()?;
+        Ok((profile, disk))
+    }
+
+    fn matches(&self, path: &Path, disk: &str) -> Result<()> {
+        ensure!(
+            usb_serial(path)? == self.serial
+                && value(path.join("size"))? == self.sectors.to_string(),
+            "wrong disk"
+        );
+        ensure!(
+            value(path.join("queue/logical_block_size"))? == "512"
+                && value(path.join("queue/write_cache"))? == "write through",
+            "unsupported sector size or volatile cache"
+        );
+        let file = File::open(format!("/dev/{disk}"))?;
+        let mut sector = [0; 512];
+        file.read_exact_at(&mut sector, 512)?;
+        ensure!(
+            &sector[..8] == b"EFI PART"
+                && guid(sector[56..72].try_into()?, true).eq_ignore_ascii_case(&self.gpt),
+            "GPT mismatch"
+        );
+        for v in &self.volumes {
+            let sys = path.join(format!("{disk}{}", v.number));
+            ensure!(
+                value(sys.join("start"))? == v.start.to_string()
+                    && value(sys.join("size"))? == v.sectors.to_string(),
+                "partition mismatch"
+            );
+            let id = if v.name == "efi" {
+                file.read_exact_at(&mut sector, v.start * 512)?;
+                let offset = if sector[22..24] == [0, 0] { 67 } else { 39 };
+                let serial = u32::from_le_bytes(sector[offset..offset + 4].try_into()?);
+                format!("{:04X}-{:04X}", serial >> 16, serial & 65535)
+            } else {
+                file.read_exact_at(&mut sector, v.start * 512 + 1024)?;
+                ensure!(sector[56..58] == [0x53, 0xef], "missing ext4 signature");
+                guid(sector[104..120].try_into()?, false)
+            };
+            ensure!(
+                id.eq_ignore_ascii_case(&v.uuid),
+                "{} filesystem mismatch",
+                v.name
+            );
+        }
+        Ok(())
+    }
+
+    pub fn candidate(&self) -> Result<Option<Disk>> {
+        let mut found = None;
+        for item in fs::read_dir("/sys/block")? {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("sd")
+                || usb_serial(&item.path()).as_deref().ok() != Some(self.serial.as_str())
+            {
+                continue;
+            }
+            if found.is_some() {
+                bail!("ambiguous USB identity");
+            }
+            let disk = Disk {
+                name,
+                sequence: value(item.path().join("diskseq"))?.parse()?,
+            };
+            self.matches(&item.path(), &disk.name)?;
+            ensure!(disk.present(), "disk changed during verification");
+            found = Some(disk);
+        }
+        Ok(found)
+    }
+}
+
+pub struct Disk {
+    pub name: String,
+    sequence: u64,
+}
+impl Disk {
+    pub fn present(&self) -> bool {
+        value(format!("/sys/block/{}/diskseq", self.name))
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            == Some(self.sequence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Profile {
+        serde_json::from_str(include_str!("../../../arch/test/profile.json")).unwrap()
+    }
+
+    #[test]
+    fn accepts_lab_geometry_and_gpt_encoding() {
+        let p = fixture();
+        p.validate().unwrap();
+        let bytes = [
+            0x78, 0x56, 0x34, 0x12, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x44, 0x44,
+            0x44, 0x44,
+        ];
+        assert_eq!(guid(bytes, true), p.gpt);
+    }
+
+    #[test]
+    fn rejects_ambiguous_identity_and_rule_injection() {
+        let mut p = fixture();
+        p.volumes[1].uuid = p.volumes[0].uuid.clone();
+        assert!(p.validate().is_err());
+        for serial in ["", "USB*", "a\"b", "a\nb"] {
+            let mut p = fixture();
+            p.serial = serial.into();
+            assert!(p.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_overlap_overflow_and_missing_root() {
+        for start in [0, 2048, 395263, 524288, u64::MAX] {
+            let mut p = fixture();
+            p.volumes[1].start = start;
+            assert!(p.validate().is_err());
+        }
+        let mut p = fixture();
+        p.volumes.remove(0);
+        assert!(p.validate().is_err());
+    }
+}

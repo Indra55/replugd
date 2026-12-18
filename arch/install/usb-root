@@ -1,0 +1,23 @@
+#!/usr/bin/bash
+build() {
+    local prefix=${USBROOT_PREFIX:-} service=/usr/lib/systemd/system/usb-root.service
+    local bin=/usr/bin/replugd config=/etc/usb-root.json rules=/etc/udev/rules.d/99-usb-root.rules
+    map add_module dm_mod dm_multipath dm_round_robin usb_storage uas
+    printf '%s\n' dm_mod dm_multipath dm_round_robin usb_storage uas |
+        add_file - /etc/modules-load.d/usb-root.conf 644
+    map add_udev_rule 10-dm.rules 13-dm-disk.rules 95-dm-notify.rules
+    add_binary "$prefix$bin" "$bin"
+    add_binary /usr/bin/dmsetup
+    {
+        echo /usr/bin/dmsetup
+        LC_ALL=C ldd /usr/bin/dmsetup | awk '$1 ~ /^\// {print $1; next} $3 ~ /^\// {print $3}'
+    } | add_file - /etc/usb-root.runtime 600
+    add_file "$prefix$config" "$config" 600
+    add_file "$prefix$rules" "$rules" 644
+    add_file "$prefix$service" "$service" 644
+    add_symlink "/usr/lib/systemd/system/initrd.target.wants/usb-root.service" "$service"
+}
+
+help() {
+    echo "USB root recovery. Requires systemd, an enrolled profile and its udev rules."
+}
