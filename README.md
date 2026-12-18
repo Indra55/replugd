@@ -8,7 +8,8 @@ Linux device-mapper queues disk I/O while the drive is missing. A small Rust ser
 
 ## Demo
 
-[![Watch replugd demo video (0:38, MP4 with audio)](https://github.com/Indra55/replugd/releases/download/demo-media/replugd-demo-thumb.png)](https://github.com/Indra55/replugd/releases/download/demo-media/replugd-demo.mp4)
+https://github.com/user-attachments/assets/4194d78b-c392-4595-be97-456d6bb960e6
+
 
 *Click to open/download the demo video with audio (`replugd-demo.mp4`, 8.6 MB).*
 
