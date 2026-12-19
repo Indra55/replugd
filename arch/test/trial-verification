@@ -3,6 +3,7 @@
 set -euo pipefail
 (( EUID != 0 ))
 cd "$(dirname "$0")/../.."
+export PATH="$PWD/.tools/usr/bin:$PATH"
 work=$(mktemp -d /tmp/trial-verification.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 export XDG_STATE_HOME=$work
@@ -23,6 +24,11 @@ cat > profile.json <<'JSON'
 JSON
 cat >> arch/test/qemu.sh <<'STUB'
 mkinitcpio() {
+    source ./config
+    for rule in 10-dm 13-dm-disk 95-dm-notify; do
+        [[ " ${FILES[*]} " == *" /usr/lib/udev/rules.d/$rule.rules "* ]]
+    done
+    [[ " ${BINARIES[*]} " == *" /usr/bin/dmsetup "* ]]
     mkdir -p tree/{etc,usr/bin,usr/lib/systemd/system}
 }
 sleep() { [[ $1 == 5 ]] || command sleep "$1"; }
@@ -31,12 +37,29 @@ STUB
 cat > guest <<'GUEST'
 set -eu
 stage=$XDG_STATE_HOME
+if [[ $fault == stopped ]]; then
+    echo 'probe.service: Deactivated successfully.' > "$stage/serial.log"
+    grep -qx quit
+    exit 0
+fi
 {
     echo TRIAL_READY
     echo TRIAL_PAUSED
+    if [[ $fault == unmount ]]; then echo 'Unmounting /home... private-id'; fi
+    echo TRIAL_RESUMED
     echo TRIAL_PASSED
 } > "$stage/serial.log"
 cat >/dev/null
+while read -r name _ start _; do
+    printf 'before\nafter\n' > record
+    if [[ $fault == "stale-$name" ]]; then echo before > record; fi
+    if [[ $name == efi ]]; then
+        mcopy -i efi.fs record ::/trial-data
+    else
+        debugfs -w -R 'write record /trial-data' "$name.fs"
+    fi
+    dd if="$name.fs" of=disk.raw bs=1M seek="$((start*512))B" conv=notrunc,sparse status=none
+done < volumes.tsv
 profile=$stage/stage/etc/usb-root.json
 case $fault in
     malformed) echo '{' > "$profile" ;;
@@ -49,18 +72,27 @@ case $fault in
 esac
 GUEST
 export fault
-for fault in clean malformed missing duplicate changed short ext4 fat; do
+for fault in clean malformed missing duplicate changed short ext4 fat stale-{root,home,boot,efi} unmount stopped; do
     cp profile.json stage/etc/usb-root.json
     if [[ $fault != clean ]]; then sha256sum sums > tested; fi
     : > serial.log
     result=0
     timeout 15 bash arch/trial/test >run.log 2>&1 || result=$?
-    grep -qx TRIAL_PASSED serial.log || { cat run.log; exit 1; }
+    if [[ $fault == stopped ]]; then
+        (( result == 1 )) || { cat run.log; exit 1; }
+        grep -Fxq 'probe.service: Deactivated' last-failure.log
+    else
+        grep -qx TRIAL_PASSED serial.log || { cat run.log; exit 1; }
+    fi
     if [[ $fault == clean ]]; then
         (( result == 0 )) || { cat run.log; exit 1; }
         sha256sum -c tested
     else
         (( result != 0 )) && [[ ! -s tested ]] || { cat run.log; exit 1; }
+        if [[ $fault == unmount ]]; then
+            grep -qx Unmounting last-failure.log
+            if grep -q private-id last-failure.log; then exit 1; fi
+        fi
     fi
     echo "PASS $fault"
 done

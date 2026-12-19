@@ -1,6 +1,8 @@
 #!/usr/bin/busybox sh
 set -eu
 b=/usr/bin/busybox
+trap 'echo TRIAL_FAILED' EXIT
+trap 'exit 1' TERM HUP INT
 systemctl is-active --quiet usb-root.service
 [ "$($b cat /run/usb-root/state)" = online ]
 [ "$($b wc -l < /proc/swaps)" = 1 ]
@@ -12,6 +14,11 @@ for item in root:/ home:/home boot:/boot efi:/boot/efi; do
     $b grep -Fq " $id / $point " /proc/self/mountinfo
     echo "TRIAL mapped $point"
 done
+mount_ids() {
+    # shellcheck disable=SC2016
+    $b awk '$5 == "/" || $5 == "/home" || $5 == "/boot" || $5 == "/boot/efi" {print $1, $3, $5}' /proc/self/mountinfo
+}
+original=$(mount_ids)
 cg=/sys/fs/cgroup/user.slice
 $b mkdir -p "$cg"
 $b sh -ec '
@@ -32,14 +39,17 @@ for fd in 3 4 5 6; do echo after >&"$fd"; done
 exec 3>&- 4>&- 5>&- 6>&-
 $b sync
 while [ "$tick" = "$($b wc -c </run/tick)" ]; do $b sleep 0.1; done
-[ "$($b cat /run/usb-root/state)" = online ]
+until $b grep -qx online /run/usb-root/state; do $b sleep 0.1; done
+[ "$(mount_ids)" = "$original" ]
 for p in / /home /boot /boot/efi; do
     [ "$($b cat "$p/trial-data")" = "before
 after" ]
 done
+echo TRIAL_RESUMED
 umount /boot/efi
 umount /boot
 umount /home
 mount -o remount,ro /
+trap - EXIT
 echo TRIAL_PASSED
 $b poweroff -f

@@ -10,10 +10,26 @@ stage=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/usb-root/last-trial")
 # Invalidate earlier success before starting another rehearsal.
 : >"$stage/tested"
 (cd "$stage" && sha256sum -c sums)
+export PATH="$repo/.tools/usr/bin:$PATH"
+command -v mcopy >/dev/null || { echo "Install mtools for EFI readback" >&2; exit 1; }
 profile=$stage/stage/etc/usb-root.json
 kernel=/usr/lib/modules/$(uname -r)/vmlinuz
 work=$(mktemp -d /tmp/usbtrial.XXXXXXXX)
-trap 'rm -rf -- "$work"' EXIT
+log=$stage/serial.log
+: >"$log"
+failed='TRIAL_FAILED|probe\.service: (Deactivated|Failed|Main process exited)|Stopped File System Check on /dev/mapper/usbroot-(home|boot|efi)'
+cleanup() {
+    if (( $? != 0 )); then
+        # Only keep known markers in the shareable trace. The serial log is private.
+        {
+            grep -Eo "TRIAL_(READY|PAUSED|RESUMED|PASSED)|$failed|Unmounting|Unmounted" "$log" || true
+            echo 'Rehearsal failed'
+        } > "$stage/last-failure.log"
+        cat "$stage/last-failure.log" >&2
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
 cd "$work"
 # Run jq directly so a parser failure cannot look like an empty loop.
 trial_volumes() {
@@ -28,7 +44,9 @@ trial_volumes > volumes.tsv
 mkdir tree
 cat >config <<'CONF'
 HOOKS=(base systemd)
-BINARIES=(/usr/bin/fsck /usr/bin/e2fsck /usr/bin/fsck.ext4 /usr/bin/fsck.fat /usr/bin/fsck.vfat)
+# Keep mapper aliases across udev change events after switch_root.
+FILES=(/usr/lib/udev/rules.d/{10-dm,13-dm-disk,95-dm-notify}.rules)
+BINARIES=(/usr/bin/dmsetup /usr/bin/fsck /usr/bin/e2fsck /usr/bin/fsck.ext4 /usr/bin/fsck.fat /usr/bin/fsck.vfat)
 MODULES=(vfat nls_iso8859-1)
 CONF
 mkinitcpio --nopost -d "$work/tree" -c "$work/config"
@@ -70,33 +88,45 @@ while read -r name id start sectors; do
     dd if="$name.fs" of=disk.raw bs=1M seek="$((start*512))B" conv=notrunc,sparse status=none
 done < volumes.tsv
 stick="usb-storage,id=stick,drive=media,serial=$(jq -r .serial "$profile"),write-cache=off"
-log="$stage/serial.log"
-: >"$log"
 {
     # Attach before starting the CPUs to keep the serial out of process arguments.
     echo "device_add $stick"
     echo cont
-    wait_for "$log" TRIAL_READY
+    wait_for "$log" TRIAL_READY "$failed"
     echo 'device_del stick'
-    wait_for "$log" TRIAL_PAUSED
+    wait_for "$log" TRIAL_PAUSED "$failed"
     sleep 5
     echo "device_add $stick"
+    wait_for "$log" TRIAL_PASSED "$failed"
 } | timeout 135 "${qemu[@]}" -m 1536M -serial "file:$log" \
     -kernel "$kernel" -initrd "$stage/initramfs-linux-usbroot.img" \
-    -append "$(cat "$stage/args") console=ttyS0 panic=1 systemd.log_target=console systemd.unit=probe.service" \
+    -append "$(cat "$stage/args") console=ttyS0 panic=1 systemd.log_target=console systemd.log_color=no systemd.unit=probe.service" \
     -S >monitor.log
 grep '^TRIAL' "$log"
-grep -q TRIAL_PASSED "$log"
+awk '/^TRIAL_READY/ { ready=1 }
+     /^TRIAL_PAUSED/ && ready { paused=1 }
+     /^TRIAL_RESUMED/ && paused { resumed=1 }
+     ready && !resumed && /Unmounting|Unmounted|(home|boot|boot-efi)\.mount: Deactivated/ { exit 1 }
+     /^TRIAL_PASSED/ && resumed { passed=1 }
+     END { if (!passed) exit 1 }' "$log"
 if grep -Eq 'EXT4-fs error|Aborting journal|Buffer I/O error on dev dm-|FAT-fs .*error' "$log"; then exit 1; fi
 trial_volumes > after.tsv
 cmp volumes.tsv after.tsv
 [[ $(stat -c %s disk.raw) == "$disk_bytes" ]] || { echo "Trial disk size changed" >&2; exit 1; }
 checked=0
+printf 'before\nafter\n' > expected
 while read -r name _ start _; do
     bytes=$(stat -c %s "$name.fs")
     dd if=disk.raw of=after.fs bs=1M skip="$((start*512))B" count="${bytes}B" status=none
     [[ $(stat -c %s after.fs) == "$bytes" ]] || { echo "Short read for $name" >&2; exit 1; }
-    if [[ $name == efi ]]; then fsck.fat -n after.fs; else e2fsck -fn after.fs; fi
+    if [[ $name == efi ]]; then
+        fsck.fat -n after.fs
+        mcopy -i after.fs ::/trial-data "$name.record"
+    else
+        e2fsck -fn after.fs
+        debugfs -R "dump /trial-data $name.record" after.fs
+    fi
+    cmp expected "$name.record"
     ((++checked))
 done < after.tsv
 (( checked == 4 )) || { echo "Expected four filesystem checks" >&2; exit 1; }

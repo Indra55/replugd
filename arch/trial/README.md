@@ -1,6 +1,6 @@
 # Optional GRUB entry
 
-**Known issue** — The four-volume rehearsal can stop before `TRIAL_PASSED`. Treat a timeout or a stopped probe as a failed run. Do not install or unplug the system drive after a failure.
+**Keep the system drive connected.** A timeout, stopped probe or failed offline check invalidates the rehearsal. Do not install after a failure.
 
 Use an expendable Arch installation with verified backups, rescue media and a working normal boot entry. Keep the drive connected. A fallback boot cannot restore lost writes.
 
@@ -8,18 +8,24 @@ The builder expects a systemd mkinitcpio setup, GRUB sourcing an unused `custom.
 
 ## Rehearse
 
-Start from the normal boot entry. Use the [Arch dependencies](../README.md) plus GRUB, jq, dosfstools and e2fsprogs with tar support.
+Start from the normal boot entry. Use the [Arch dependencies](../README.md) plus GRUB, dosfstools, mtools and e2fsprogs with tar support.
 
 ```sh
 ./arch/trial/build
 ./arch/trial/test
 ```
 
-The VM uses the staged initramfs with synthetic filesystems and a dummy swap partition. It checks a paused process, four open files and offline filesystem integrity. The builder keeps disk identifiers and rollback files outside the checkout. Preserve this private directory.
+The VM boots the staged initramfs with synthetic filesystems and a dummy swap partition. Its root includes the device-mapper rules needed to preserve mapper names after switching out of the initramfs. The probe checks that the process pauses, the four mounts retain their identities and writes resume through open files.
+
+`TRIAL_PASSED` ends the guest checks. Wait for the host script to exit successfully. It checks each filesystem offline and compares the saved record on each volume with the expected bytes before writing `tested`.
+
+The builder keeps disk identifiers and rollback files outside the checkout. Preserve this private directory.
 
 ```sh
 stage=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/usb-root/last-trial")
 ```
+
+After a VM failure, `$stage/last-failure.log` contains selected event names from the last failed run. Keep the full `serial.log` private. Run `./arch/test/trial-verification` for focused checks with a simulated guest and temporary filesystems.
 
 ## Install and check
 
