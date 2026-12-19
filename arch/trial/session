@@ -3,8 +3,9 @@ set -eu
 b=/usr/bin/busybox
 trap 'echo TRIAL_FAILED' EXIT
 trap 'exit 1' TERM HUP INT
+$b grep -q QEMU /sys/class/dmi/id/sys_vendor
 systemctl is-active --quiet usb-root.service
-[ "$($b cat /run/usb-root/state)" = online ]
+until $b grep -qx online /run/usb-root/state; do $b sleep 0.1; done
 [ "$($b wc -l < /proc/swaps)" = 1 ]
 for item in root:/ home:/home boot:/boot efi:/boot/efi; do
     name=${item%:*}
@@ -37,8 +38,16 @@ $b sleep 0.5
 echo TRIAL_PAUSED
 for fd in 3 4 5 6; do echo after >&"$fd"; done
 exec 3>&- 4>&- 5>&- 6>&-
+# Only this disposable QEMU guest returns a known synthetic disk.
+while ! $b grep -qx online /run/usb-root/state; do
+    if [ -s /run/usb-root/pending ]; then
+        $b cat /run/usb-root/pending > /run/usb-root/approve
+    fi
+    $b sleep 0.1
+done
 $b sync
 while [ "$tick" = "$($b wc -c </run/tick)" ]; do $b sleep 0.1; done
+until $b grep -qx 'frozen 0' "$cg/cgroup.events"; do $b sleep 0.1; done
 until $b grep -qx online /run/usb-root/state; do $b sleep 0.1; done
 [ "$(mount_ids)" = "$original" ]
 for p in / /home /boot /boot/efi; do

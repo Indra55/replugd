@@ -20,6 +20,7 @@ home_id=$(uuidgen)
 echo "$guid" >stage/etc/demo-guid
 cat > stage/etc/usb-root.json <<PROFILE
 {
+ "exclusive_custody": true,
  "serial":"DEMO_SERIAL", "gpt":"$guid", "sectors":DEMO_SECTORS,
  "volumes":[
   {"name":"root","number":2,"start":198656,"sectors":393216,"uuid":"$root_id"},

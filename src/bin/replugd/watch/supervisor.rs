@@ -10,6 +10,7 @@ use std::{env, fs, process::Command, thread, time::Duration};
 pub(super) struct Session {
     parent: u32,
     pub profile: Profile,
+    pub metadata: Vec<u8>,
     pub disk: Disk,
     pub link: String,
     pub link_id: String,
@@ -49,7 +50,12 @@ pub(crate) fn monitor() -> Result<()> {
     super::watch(session, env::var_os("REPLUGD_RESTART").is_some())
 }
 
-pub(super) fn supervise(profile: Profile, disk: Disk, link: String) -> Result<()> {
+pub(super) fn supervise(
+    profile: Profile,
+    disk: Disk,
+    link: String,
+    metadata: Vec<u8>,
+) -> Result<()> {
     let name = link.trim_start_matches("/dev/");
     let link_id = fs::read_to_string(format!("/sys/class/block/{name}/dev"))?;
     let mut maps = Vec::new();
@@ -64,6 +70,7 @@ pub(super) fn supervise(profile: Profile, disk: Disk, link: String) -> Result<()
     let session = Session {
         parent: std::process::id(),
         profile,
+        metadata,
         disk,
         link,
         link_id: link_id.trim().into(),

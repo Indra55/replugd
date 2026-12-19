@@ -12,6 +12,8 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    #[serde(default)]
+    pub exclusive_custody: bool,
     pub serial: String,
     pub gpt: String,
     pub sectors: u64,
@@ -187,6 +189,7 @@ impl Profile {
             "requires GPT and 512-byte logical sectors"
         );
         let profile = Self {
+            exclusive_custody: false,
             serial: usb_serial(&disk)?,
             gpt: property(&dev, "ID_PART_TABLE_UUID")?,
             sectors: value(disk.join("size"))?.parse()?,
@@ -196,7 +199,7 @@ impl Profile {
         Ok((profile, disk))
     }
 
-    fn matches(&self, path: &Path, disk: &str) -> Result<()> {
+    fn matches(&self, path: &Path, disk: &str) -> Result<Vec<u8>> {
         ensure!(
             usb_serial(path)? == self.serial
                 && value(path.join("size"))? == self.sectors.to_string(),
@@ -208,13 +211,17 @@ impl Profile {
             "unsupported sector size or volatile cache"
         );
         let file = File::open(format!("/dev/{disk}"))?;
-        let mut sector = [0; 512];
-        file.read_exact_at(&mut sector, 512)?;
+        // LBA 1 contains the GPT header. Retain the first 16 KiB of entries.
+        let logical = 512;
+        let mut metadata = vec![0; 2 * logical + 16384];
+        file.read_exact_at(&mut metadata, 0)?;
+        let sector = &metadata[logical..logical + 512];
         ensure!(
             &sector[..8] == b"EFI PART"
                 && guid(sector[56..72].try_into()?, true).eq_ignore_ascii_case(&self.gpt),
             "GPT mismatch"
         );
+        let mut sector = [0; 512];
         for v in &self.volumes {
             let sys = path.join(format!("{disk}{}", v.number));
             ensure!(
@@ -238,10 +245,10 @@ impl Profile {
                 v.name
             );
         }
-        Ok(())
+        Ok(metadata)
     }
 
-    pub fn candidate(&self) -> Result<Option<Disk>> {
+    pub fn unique_disk(&self) -> Result<Option<Disk>> {
         let mut found = None;
         for item in fs::read_dir("/sys/block")? {
             let item = item?;
@@ -258,18 +265,38 @@ impl Profile {
                 name,
                 sequence: value(item.path().join("diskseq"))?.parse()?,
             };
-            self.matches(&item.path(), &disk.name)?;
-            ensure!(disk.present()?, "disk changed during verification");
             found = Some(disk);
         }
         Ok(found)
+    }
+
+    pub fn candidate(&self) -> Result<Option<(Disk, Vec<u8>)>> {
+        let Some(disk) = self.unique_disk()? else {
+            return Ok(None);
+        };
+        let metadata = self.candidate_for(&disk)?;
+        Ok(Some((disk, metadata)))
+    }
+
+    pub fn candidate_for(&self, disk: &Disk) -> Result<Vec<u8>> {
+        let metadata = self.matches(&Path::new("/sys/block").join(&disk.name), &disk.name)?;
+        self.check_unique(disk)?;
+        Ok(metadata)
+    }
+
+    pub fn check_unique(&self, disk: &Disk) -> Result<()> {
+        ensure!(
+            self.unique_disk()?.as_ref() == Some(disk),
+            "disk changed during verification"
+        );
+        Ok(())
     }
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disk {
     pub name: String,
-    sequence: u64,
+    pub sequence: u64,
 }
 impl Disk {
     pub fn present(&self) -> Result<bool> {

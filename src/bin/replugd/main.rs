@@ -8,7 +8,10 @@ use std::{env, fs, io, path::Path};
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
-    match (args.next().as_deref(), args.next()) {
+    let mode = args.next();
+    let option = args.next();
+    ensure!(args.next().is_none(), "unexpected argument");
+    match (mode.as_deref(), option.as_deref()) {
         (Some("check"), None) => {
             let profile = discover(false)?;
             println!(
@@ -17,15 +20,25 @@ fn main() -> Result<()> {
             );
             println!("Hardware durability and exclusive custody require separate verification.");
         }
-        (Some(mode @ ("profile" | "trial-profile")), None) => {
-            let profile = discover(mode == "trial-profile")?;
+        (Some(mode @ ("profile" | "trial-profile")), None | Some("--exclusive-custody")) => {
+            let mut profile = discover(mode == "trial-profile")?;
+            profile.exclusive_custody = option.is_some();
+            if profile.exclusive_custody {
+                eprintln!(
+                    "Automatic reconnect requires the same unchanged drive under exclusive control. Never attach a clone or externally modified disk."
+                );
+            } else {
+                eprintln!(
+                    "Manual reconnect. Prepare an independent root console in RAM before disconnecting."
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&profile)?);
         }
         (Some("rules"), None) => print_rules()?,
         (Some("status"), None) => println!("{}", fs::read_to_string("/run/usb-root/state")?.trim()),
         (Some("watch"), None) => start_watcher()?,
         (Some("monitor"), None) => watch::monitor()?,
-        _ => bail!("usage: replugd check | profile | rules | status"),
+        _ => bail!("usage: replugd check | profile [--exclusive-custody] | rules | status"),
     }
     Ok(())
 }

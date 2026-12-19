@@ -1,5 +1,6 @@
 //! The initrd owns setup. After switch_root everything used to reconnect
 //! lives under /run, including dmsetup and its dynamic loader.
+mod approval;
 mod freeze;
 mod supervisor;
 use super::profile::{Disk, Profile};
@@ -86,30 +87,29 @@ fn create(profile: &Profile, disk: &Disk) -> Result<String> {
 }
 
 fn state(message: &str) {
+    publish("/state", message);
+}
+
+fn publish(path: &str, message: &str) {
     // Diagnostics must never prevent a reconnect, even if /run is full.
-    if let Err(error) =
-        fs::write("/state.tmp", message).and_then(|_| fs::rename("/state.tmp", "/state"))
+    if let Err(error) = fs::write(format!("{path}.tmp"), message)
+        .and_then(|_| fs::rename(format!("{path}.tmp"), path))
     {
         eprintln!("Cannot update USB root status: {error}");
     }
 }
 
-fn wait_disk(profile: &Profile, recovering: Option<&str>) -> Disk {
+fn boot_disk(profile: &Profile) -> (Disk, Vec<u8>) {
     let mut last_error = String::new();
     loop {
         match profile.candidate() {
-            Ok(Some(disk)) => return disk,
+            Ok(Some(candidate)) => return candidate,
             Ok(None) => (),
-            Err(error) => {
-                let reason = error.to_string();
-                if reason != last_error {
-                    if let Some(status) = recovering {
-                        state(&format!("{status} ({reason})"));
-                    }
-                    eprintln!("USB root verification pending: {error}");
-                    last_error = reason;
-                }
+            Err(error) if last_error != error.to_string() => {
+                eprintln!("USB root verification pending: {error}");
+                last_error = error.to_string();
             }
+            Err(_) => (),
         }
         thread::sleep(INTERVAL);
     }
@@ -188,7 +188,7 @@ fn reconnect(session: &Session, candidate: &Disk, reload: bool) -> Result<()> {
         }
         // Leave the link suspended if the disk vanished. Only a newly
         // verified candidate and fresh table can resume it on the next try.
-        ensure!(candidate.present()?, "disk changed while suspended");
+        session.profile.check_unique(candidate)?;
         dm(&["resume", LINK])?;
     }
     ensure!(!suspended(&session.link)?, "link still suspended");
@@ -198,39 +198,87 @@ fn reconnect(session: &Session, candidate: &Disk, reload: bool) -> Result<()> {
         Path::new(&backing).exists() && candidate.present()?,
         "backing disk changed"
     );
+    session.profile.check_unique(candidate)?;
     dm(&["message", DISK, "0", "reinstate_path", &session.link])?;
     Ok(())
 }
 
+fn verified_disk(session: &Session, first: &mut Option<u64>) -> Result<Option<Disk>> {
+    let Some(disk) = session.profile.unique_disk()? else {
+        return Ok(None);
+    };
+    let changed = *first != Some(disk.sequence);
+    let metadata = session.profile.candidate_for(&disk)?;
+    ensure!(metadata == session.metadata, "partition metadata changed");
+    if changed {
+        *first = Some(disk.sequence);
+    }
+    Ok(Some(disk))
+}
+
+fn approved_disk(
+    session: &Session,
+    approval: &mut approval::Approval,
+    first: &mut Option<u64>,
+) -> Result<Option<Disk>> {
+    let candidate = verified_disk(session, first);
+    if session.profile.exclusive_custody {
+        return candidate;
+    }
+    let root = Path::new("/");
+    match candidate {
+        Ok(Some(disk)) => {
+            ensure!(approval.allowed(root, &disk)?, "manual approval required");
+            Ok(Some(disk))
+        }
+        other => {
+            approval.cancel(root)?;
+            other
+        }
+    }
+}
+
 fn recover(session: &mut Session, reason: &str, mut reload: bool) {
+    let mut approval = approval::Approval::default();
+    let mut first = None;
     state(reason);
+    let mut last = reason.to_owned();
     if let Err(error) = freeze::request() {
         eprintln!("Cannot freeze user.slice: {error}");
     }
     loop {
-        let candidate = wait_disk(&session.profile, Some(reason));
-        reload |= candidate != session.disk;
-        match reconnect(session, &candidate, reload) {
-            Ok(()) => {
-                session.disk = candidate;
-                return;
+        let status = match approved_disk(session, &mut approval, &mut first) {
+            Ok(None) => reason.to_owned(),
+            Err(error) => format!("{reason} ({error})"),
+            Ok(Some(candidate)) => {
+                reload |= candidate != session.disk;
+                match reconnect(session, &candidate, reload) {
+                    Ok(()) => {
+                        session.disk = candidate;
+                        return;
+                    }
+                    Err(error) => {
+                        reload = true;
+                        format!("waiting ({error})")
+                    }
+                }
             }
-            Err(error) => {
-                state(&format!("waiting ({error})"));
-                reload = true;
-                thread::sleep(Duration::from_secs(1));
-            }
+        };
+        if status != last {
+            state(&status);
+            last = status;
         }
+        thread::sleep(INTERVAL);
     }
 }
 
 pub fn run(profile: Profile) -> Result<()> {
     prepare()?;
-    let disk = wait_disk(&profile, None);
+    let (disk, metadata) = boot_disk(&profile);
     let link = create(&profile, &disk)?;
     rustix::process::chroot(RUNTIME)?;
     env::set_current_dir("/")?;
-    supervisor::supervise(profile, disk, link)
+    supervisor::supervise(profile, disk, link, metadata)
 }
 
 fn watch(mut session: Session, restarting: bool) -> Result<()> {

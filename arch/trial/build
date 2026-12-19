@@ -1,7 +1,8 @@
 #!/usr/bin/bash
 # Prepare an optional boot entry. Never write to /boot from this builder.
 set -euo pipefail
-(( EUID != 0 && $# == 0 ))
+(( EUID != 0 ))
+[[ $# == 0 || ( $# == 1 && $1 == --exclusive-custody ) ]] || exit 2
 cd "$(dirname "$0")/../.."
 source arch/trial/inputs.sh
 umask 077
@@ -17,7 +18,7 @@ export MKINITCPIO_INSTALL="$USBROOT_PREFIX/usr/lib/initcpio/install:/usr/lib/ini
 mkdir -p "$USBROOT_PREFIX/etc/udev/rules.d"
 tar -xf dist/replugd-arch-x86_64.tar.gz -C "$USBROOT_PREFIX"
 cd "$out"
-stage/usr/bin/replugd trial-profile > stage/etc/usb-root.json
+stage/usr/bin/replugd trial-profile "$@" > stage/etc/usb-root.json
 jq -e '(.volumes | map(.name) | sort) == ["boot","efi","home","root"]' stage/etc/usb-root.json >/dev/null
 stage/usr/bin/replugd rules <stage/etc/usb-root.json >stage/etc/udev/rules.d/99-usb-root.rules
 udevadm verify "$out/stage/etc/udev/rules.d/99-usb-root.rules"
