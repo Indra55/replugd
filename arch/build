@@ -3,14 +3,20 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Rust panic locations can include the builder's private Cargo registry path.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/user"
-cargo build --release --locked --bin replugd
-if grep -aqF "$HOME/" target/release/replugd; then
+binary=$(cargo build --release --locked --bin replugd --message-format=json-render-diagnostics |
+    jq -ers '
+        map(select(.reason == "compiler-artifact" and .target.kind == ["bin"]
+                   and .target.name == "replugd") | .executable)
+        | if length == 1 and (.[0] | type == "string" and length > 0)
+          then .[0] else error("expected one replugd executable from Cargo") end
+    ')
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+install -Dm755 "$binary" "$stage/usr/bin/replugd"
+if grep -aqF "$HOME/" "$stage/usr/bin/replugd"; then
     echo 'Refusing to package a binary containing a local home path.' >&2
     exit 1
 fi
-stage=$(mktemp -d target/package.XXXXXXXX)
-trap 'rm -rf -- "$stage"' EXIT
-install -Dm755 target/release/replugd "$stage/usr/bin/replugd"
 install -Dm644 arch/usb-root.service "$stage/usr/lib/systemd/system/usb-root.service"
 install -Dm644 arch/install/usb-root "$stage/usr/lib/initcpio/install/usb-root"
 mkdir -p dist

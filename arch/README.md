@@ -16,7 +16,7 @@ A mismatch leaves I/O queued. A failed map operation can stop recovery. Detectio
 
 ## Arch x86-64
 
-Use the running kernel's installed image and modules, Rust with Cargo, systemd, mkinitcpio, device-mapper, e2fsprogs, util-linux, diffutils and QEMU x86 with SeaBIOS. Run from the repository root without sudo. The scripts prefer local QEMU tools under `.tools/usr` if present.
+Use the running kernel's installed image and modules, Rust with Cargo, jq, systemd, mkinitcpio, device-mapper, e2fsprogs, util-linux, diffutils and QEMU x86 with SeaBIOS. Run from the repository root without sudo. The scripts prefer local QEMU tools under `.tools/usr` if present.
 
 ```sh
 ./arch/test/run
@@ -42,5 +42,7 @@ Run one experiment with `target/debug/replugd-lab root`. Other modes are `contro
 ## Packaging
 
 `./arch/build` packages the `replugd` watcher, service and mkinitcpio hook. Verify with `(cd dist && sha256sum -c SHA256SUMS)`.
+
+The builder uses jq to read the executable path from Cargo. Run `./arch/test/packaging` to compare the packaged binary with clean and incremental builds in both default and custom target directories.
 
 Keep `target/`, `dist/`, `.tools/`, profiles, generated rules, boot images and logs out of source releases. They can contain local paths or device identifiers. The [test profile](test/profile.json) uses invented values.

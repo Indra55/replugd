@@ -7,7 +7,7 @@ repo=$PWD
 export DEMO=$repo/arch/image
 [[ ! -f /etc/fstab.initramfs ]] || { echo 'Refusing to include host fstab.' >&2; exit 1; }
 ./arch/build
-work=$(mktemp -d "$repo/target/demo.XXXXXXXX")
+work=$(mktemp -d "$repo/dist/demo.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 export USBROOT_PREFIX=$work/stage
