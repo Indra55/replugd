@@ -243,10 +243,16 @@ fn recover(session: &mut Session, reason: &str, mut reload: bool) {
     let mut first = None;
     state(reason);
     let mut last = reason.to_owned();
-    if let Err(error) = freeze::request() {
-        eprintln!("Cannot freeze user.slice: {error}");
-    }
+    let mut freeze_status = String::new();
     loop {
+        let observation = freeze::session()
+            .request()
+            .map(str::to_owned)
+            .unwrap_or_else(|e| format!("failed ({e})"));
+        if observation != freeze_status {
+            publish("/freeze-state", &observation);
+            freeze_status = observation;
+        }
         let status = match approved_disk(session, &mut approval, &mut first) {
             Ok(None) => reason.to_owned(),
             Err(error) => format!("{reason} ({error})"),
@@ -290,10 +296,20 @@ fn watch(mut session: Session, restarting: bool) -> Result<()> {
         match health(&session.disk, &session.link_id) {
             Health::Online => {
                 if !online {
-                    if let Err(error) = freeze::release() {
-                        state(&format!("waiting (thaw: {error})"));
-                        thread::sleep(INTERVAL);
-                        continue;
+                    match freeze::session().release() {
+                        Ok("thawing") => {
+                            publish("/freeze-state", "thawing");
+                            state("waiting (thawing)");
+                            thread::sleep(INTERVAL);
+                            continue;
+                        }
+                        Err(error) => {
+                            publish("/freeze-state", "thaw failed");
+                            state(&format!("waiting (thaw: {error})"));
+                            thread::sleep(INTERVAL);
+                            continue;
+                        }
+                        Ok(status) => publish("/freeze-state", status),
                     }
                     state("online");
                     online = true;

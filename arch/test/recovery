@@ -30,6 +30,7 @@ for step in reload suspend resume message thaw; do
     echo "$step" >step
     echo "DROP_$step"
     until $b grep -qx 'frozen 1' "$cg/cgroup.events"; do $b sleep 0.1; done
+    until $b grep -qx confirmed freeze-state; do $b sleep 0.1; done
     echo "RETURN_$step"
     until [ -e paused ]; do
         if [ -s error ]; then $b cat error; exit 1; fi
@@ -51,14 +52,26 @@ for step in reload suspend resume message thaw; do
     echo "RETRY_$step"
     wait_for_state '^online$'
     $b grep -qx '0' "$cg/cgroup.freeze"
+    $b grep -qx 'frozen 0' "$cg/cgroup.events"
+    $b grep -qx thawed freeze-state
     echo "RECOVERED_$step"
 done
+# Deliberately deny freeze requests in the worker's private mount.
+echo freeze >step
+until [ -e readonly ]; do $b sleep 0.1; done
+echo PROBE_DENY_FREEZE
+until $b grep -q '^failed (Read-only file system' freeze-state; do $b sleep 0.1; done
+$b grep -qx 'frozen 0' "$cg/cgroup.events"
+echo PROBE_FREEZE_FAILED
+wait_for_state '^online$'
+[ ! -e step ]
 # A pre-existing freeze must remain owned by its original requester.
 echo 1 > "$cg/cgroup.freeze"
 kill -KILL "$($b cat worker)"
 wait_for_state 'watcher exited'
 wait_for_state '^online$'
 $b grep -qx '1' "$cg/cgroup.freeze"
+$b grep -qx foreign freeze-state
 echo 0 > "$cg/cgroup.freeze"
 echo PROBE_FOREIGN_FREEZE
 echo after >>/record

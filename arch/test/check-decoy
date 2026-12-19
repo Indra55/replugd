@@ -1,0 +1,12 @@
+# shellcheck shell=sh
+# Load this function before unplug. Use shell builtins while root is offline.
+check_decoy() {
+    [ "$#" = 1 ] || return 1
+    read -r stats < "$1"
+    # shellcheck disable=SC2086
+    set -- $stats
+    # Kernel block stats since this disk appeared. Require observed reads and
+    # zero completed/merged writes, sectors written and discards.
+    [ "$#" -ge 15 ] && [ "$1" -gt 0 ] && [ "$5:$6:$7:${12}:${14}" = 0:0:0:0:0 ] || return 1
+    echo PROBE_ZERO_WRITES
+}

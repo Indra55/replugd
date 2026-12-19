@@ -5,6 +5,16 @@ set -eu
 b=/usr/bin/busybox
 if [ ! -f /step ]; then exec /real/dmsetup "$@"; fi
 read -r step </step
+if [ "$step" = freeze ]; then
+    if [ "$3" = status ] && [ ! -e /readonly ]; then
+        /usr/bin/mount -ni -o remount,bind,ro /cg /cg 2>/error
+        : >/readonly
+    elif [ "$2" = message ]; then
+        /usr/bin/mount -ni -o remount,bind,rw /cg /cg 2>/error
+        $b rm /readonly /step
+    fi
+    exec /real/dmsetup "$@"
+fi
 if [ "$step" = thaw ] && [ "$2" = message ]; then
     /real/dmsetup "$@"
     # Only the RAM worker's private bind mount becomes read-only.

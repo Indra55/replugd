@@ -84,7 +84,12 @@ if [[ $FIXTURE_MODE == --recovery ]]; then
             wait_for session.log "RECOVERED_$step" PROBE_ERROR
             echo "Recovered after $step" >&2
         done
+        wait_for session.log PROBE_DENY_FREEZE PROBE_ERROR
+        echo 'device_del stick'
+        wait_for session.log PROBE_FREEZE_FAILED PROBE_ERROR
+        echo "device_add $stick"
     } | boot session "$args" 240
+    grep PROBE_FREEZE_FAILED session.log
     grep PROBE_FOREIGN_FREEZE session.log
 else
     wrong=usb-storage,id=wrong,drive=decoy,serial=LAB0001,write-cache=off

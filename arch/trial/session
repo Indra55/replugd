@@ -32,6 +32,7 @@ for fd in 3 4 5 6; do echo before >&"$fd"; done
 $b sync
 echo TRIAL_READY
 until $b grep -qx 'frozen 1' "$cg/cgroup.events"; do $b sleep 0.1; done
+until $b grep -qx confirmed /run/usb-root/freeze-state; do $b sleep 0.1; done
 tick=$($b wc -c </run/tick)
 $b sleep 0.5
 [ "$tick" = "$($b wc -c </run/tick)" ]
@@ -48,6 +49,7 @@ done
 $b sync
 while [ "$tick" = "$($b wc -c </run/tick)" ]; do $b sleep 0.1; done
 until $b grep -qx 'frozen 0' "$cg/cgroup.events"; do $b sleep 0.1; done
+until $b grep -qx thawed /run/usb-root/freeze-state; do $b sleep 0.1; done
 until $b grep -qx online /run/usb-root/state; do $b sleep 0.1; done
 [ "$(mount_ids)" = "$original" ]
 for p in / /home /boot /boot/efi; do
