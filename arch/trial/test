@@ -6,14 +6,15 @@ umask 077
 cd "$(dirname "$0")/../.."
 repo=$PWD
 source arch/test/qemu.sh
+source arch/trial/inputs.sh
 stage=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/usb-root/last-trial")
 # Invalidate earlier success before starting another rehearsal.
 : >"$stage/tested"
-(cd "$stage" && sha256sum -c sums)
+manifest=$(cd "$stage" && sha256sum sums)
+(cd "$stage" && verify_trial_inputs)
 export PATH="$repo/.tools/usr/bin:$PATH"
 command -v mcopy >/dev/null || { echo "Install mtools for EFI readback" >&2; exit 1; }
 profile=$stage/stage/etc/usb-root.json
-kernel=/usr/lib/modules/$(uname -r)/vmlinuz
 work=$(mktemp -d /tmp/usbtrial.XXXXXXXX)
 log=$stage/serial.log
 : >"$log"
@@ -99,8 +100,8 @@ stick="usb-storage,id=stick,drive=media,serial=$(jq -r .serial "$profile"),write
     echo "device_add $stick"
     wait_for "$log" TRIAL_PASSED "$failed"
 } | timeout 135 "${qemu[@]}" -m 1536M -serial "file:$log" \
-    -kernel "$kernel" -initrd "$stage/initramfs-linux-usbroot.img" \
-    -append "$(cat "$stage/args") console=ttyS0 panic=1 systemd.log_target=console systemd.log_color=no systemd.unit=probe.service" \
+    -kernel "$trial_kernel" -initrd "$stage/initramfs-linux-usbroot.img" \
+    -append "$trial_args console=ttyS0 panic=1 systemd.log_target=console systemd.log_color=no systemd.unit=probe.service" \
     -S >monitor.log
 grep '^TRIAL' "$log"
 awk '/^TRIAL_READY/ { ready=1 }
@@ -130,4 +131,7 @@ while read -r name _ start _; do
     ((++checked))
 done < after.tsv
 (( checked == 4 )) || { echo "Expected four filesystem checks" >&2; exit 1; }
-(cd "$stage" && sha256sum -c sums && sha256sum sums > tested)
+cd "$stage"
+verify_trial_inputs
+printf '%s\n' "$manifest" | sha256sum -c -
+printf '%s\n' "$manifest" > tested

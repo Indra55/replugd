@@ -8,12 +8,16 @@ work=$(mktemp -d /tmp/trial-verification.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 export XDG_STATE_HOME=$work
 mkdir -p "$work"/{arch/trial,arch/test,usb-root,stage/etc}
-cp arch/trial/{test,session} "$work/arch/trial/"
+cp arch/trial/{test,session,inputs.sh} "$work/arch/trial/"
 cp arch/test/{probe.service,qemu.sh} "$work/arch/test/"
 cd "$work"
 echo "$work" > usb-root/last-trial
-echo 'test kernel arguments' > args
-sha256sum args > sums
+# Use local stand-ins for the host kernel, fstab and partition metadata.
+sed -i "s|/boot/vmlinuz-linux|$work/kernel|g; s|/etc/fstab|$work/fstab|g; s|/sys/dev/block|$work/sys|g" arch/trial/inputs.sh
+source arch/trial/inputs.sh
+echo kernel > kernel
+echo mounts > fstab
+echo image > initramfs-linux-usbroot.img
 cat > profile.json <<'JSON'
 {"serial":"LAB0001","sectors":1048576,"gpt":"12345678-1111-2222-3333-444444444444","volumes":[
   {"name":"root","number":1,"start":2048,"sectors":393216,"uuid":"11223344-1111-2222-3333-444444444444"},
@@ -22,6 +26,65 @@ cat > profile.json <<'JSON'
   {"name":"efi","number":4,"start":657408,"sectors":131072,"uuid":"ABCD-1234"}
 ]}
 JSON
+profile=stage/etc/usb-root.json
+cp profile.json "$profile"
+printf '%s\n' "$trial_args" > args
+trial_menu > custom.cfg
+trial_manifest > sums
+echo TRIAL_PASSED > serial.log
+sha256sum sums > tested
+verify_tested_trial
+for file in args "$profile" custom.cfg initramfs-linux-usbroot.img kernel fstab; do
+    cp "$file" original
+    echo modified >> "$file"
+    if verify_tested_trial &>/dev/null; then echo "Accepted changed $file"; exit 1; fi
+    mv original "$file"
+done
+sha256sum custom.cfg initramfs-linux-usbroot.img kernel fstab > sums
+if verify_trial_inputs &>/dev/null; then echo 'Accepted incomplete manifest'; exit 1; fi
+echo extra >> custom.cfg
+trial_manifest > sums
+if verify_trial_inputs &>/dev/null; then echo 'Accepted different GRUB menu'; exit 1; fi
+trial_menu > custom.cfg
+echo extra >> args
+trial_manifest > sums
+if verify_trial_inputs &>/dev/null; then echo 'Accepted different arguments'; exit 1; fi
+printf '%s\n' "$trial_args" > args
+trial_manifest > sums
+verify_tested_trial
+: > tested
+echo 'PASS boot inputs'
+
+mkdir sys
+for i in 1 2 3 4; do
+    mkdir "sys/8:$i"
+    for field in number start sectors; do
+        jq -r ".volumes[$((i-1))].$field" profile.json > "sys/8:$i/$field"
+    done
+    mv "sys/8:$i/number" "sys/8:$i/partition"
+    mv "sys/8:$i/sectors" "sys/8:$i/size"
+done
+findmnt() {
+    local i type=ext4
+    case $3 in
+        /) i=1 ;;
+        /home) i=2 ;;
+        /boot) i=3 ;;
+        /boot/efi) i=4; type=vfat ;;
+        *) return 1 ;;
+    esac
+    printf '%s %s / 8:%s\n' "$(jq -r ".volumes[$((i-1))].uuid" profile.json)" "$type" "$i"
+}
+verify_trial_mounts
+for i in 0 1 2 3; do
+    jq ".volumes[$i].uuid = \"changed\"" profile.json > "$profile"
+    if verify_trial_mounts; then echo "Accepted changed volume $i"; exit 1; fi
+done
+cp profile.json "$profile"
+echo 1 > sys/8:2/start
+if verify_trial_mounts; then echo 'Accepted changed partition offset'; exit 1; fi
+echo 'PASS mount identities and geometry'
+
 cat >> arch/test/qemu.sh <<'STUB'
 mkinitcpio() {
     source ./config
@@ -37,6 +100,15 @@ STUB
 cat > guest <<'GUEST'
 set -eu
 stage=$XDG_STATE_HOME
+while (( $# )); do
+    case $1 in
+        -kernel) [[ $2 == "$stage/kernel" ]]; kernel_seen=1 ;;
+        -initrd) [[ $2 == "$stage/initramfs-linux-usbroot.img" ]]; initrd_seen=1 ;;
+        -append) [[ $2 == "$(cat "$stage/args") console=ttyS0 panic=1 systemd.log_target=console systemd.log_color=no systemd.unit=probe.service" ]]; args_seen=1 ;;
+    esac
+    shift
+done
+(( kernel_seen && initrd_seen && args_seen ))
 if [[ $fault == stopped ]]; then
     echo 'probe.service: Deactivated successfully.' > "$stage/serial.log"
     grep -qx quit
@@ -66,13 +138,14 @@ case $fault in
     missing) jq 'del(.volumes[3])' "$stage/profile.json" > "$profile" ;;
     duplicate) jq '.volumes[3].name="boot"' "$stage/profile.json" > "$profile" ;;
     changed) jq '.volumes[0].start+=1' "$stage/profile.json" > "$profile" ;;
+    replaced) echo changed >> "$stage/kernel"; (cd "$stage" && source arch/trial/inputs.sh && trial_manifest > sums) ;;
     short) truncate -s 380M disk.raw ;;
     ext4) dd if=/dev/zero of=disk.raw bs=1M seek=257 count=1 conv=notrunc status=none ;;
     fat) dd if=/dev/zero of=disk.raw bs=1M seek=321 count=1 conv=notrunc status=none ;;
 esac
 GUEST
 export fault
-for fault in clean malformed missing duplicate changed short ext4 fat stale-{root,home,boot,efi} unmount stopped; do
+for fault in clean malformed missing duplicate changed short ext4 fat stale-{root,home,boot,efi} unmount stopped replaced; do
     cp profile.json stage/etc/usb-root.json
     if [[ $fault != clean ]]; then sha256sum sums > tested; fi
     : > serial.log

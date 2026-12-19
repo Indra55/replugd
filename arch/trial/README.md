@@ -15,7 +15,15 @@ Start from the normal boot entry. Use the [Arch dependencies](../README.md) plus
 ./arch/trial/test
 ```
 
-The VM boots the staged initramfs with synthetic filesystems and a dummy swap partition. Its root includes the device-mapper rules needed to preserve mapper names after switching out of the initramfs. The probe checks that the process pauses, the four mounts retain their identities and writes resume through open files.
+The build records SHA-256 checksums for `custom.cfg`, `initramfs-linux-usbroot.img`, `args`, `stage/etc/usb-root.json`, `/boot/vmlinuz-linux` and `/etc/fstab`. The rehearsal checks all six files before and after the VM runs. Rebuild and rehearse if any file changes or the trial uses an older manifest. Use only a trusted staging directory. The checksums detect stale files and provide no authentication.
+
+QEMU boots `/boot/vmlinuz-linux` with the staged initramfs and the GRUB kernel arguments. It appends only these options for serial diagnostics, panic handling and the probe.
+
+```text
+console=ttyS0 panic=1 systemd.log_target=console systemd.log_color=no systemd.unit=probe.service
+```
+
+The VM uses synthetic filesystems and a dummy swap partition. Its root includes the device-mapper rules needed to preserve mapper names after switching out of the initramfs. The probe checks that the process pauses, the four mounts retain their identities and writes resume through open files.
 
 `TRIAL_PASSED` ends the guest checks. Wait for the host script to exit successfully. It checks each filesystem offline and compares the saved record on each volume with the expected bytes before writing `tested`.
 
@@ -29,7 +37,7 @@ After a VM failure, `$stage/last-failure.log` contains selected event names from
 
 ## Install and check
 
-Only after a successful rehearsal, inspect the staged files and run `sudo ./arch/trial/install "$stage"`. This adds two files under `/boot`. It leaves the normal entry intact.
+Only after a successful rehearsal, inspect the staged files and run `sudo ./arch/trial/install "$stage"`. The installer verifies the tested manifest and checks that all four mount points still use the enrolled filesystem UUIDs, types and partition numbers, offsets and sizes on one disk. It adds two files under `/boot` and leaves the normal entry intact.
 
 Select **Arch Linux (USB Recovery - experimental)** manually. Run `sudo ./arch/trial/check` after login. If boot or verification fails, return to the ordinary entry with the drive attached.
 

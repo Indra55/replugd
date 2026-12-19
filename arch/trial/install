@@ -5,15 +5,16 @@ export PATH=/usr/bin LC_ALL=C
 umask 077
 exec 2>&1
 (( EUID == 0 && $# == 1 ))
+# shellcheck source=arch/trial/inputs.sh
+source "$(dirname "$0")/inputs.sh"
 cd "$1"
 fail() { echo "STOP. $*" >&2; exit 1; }
 trap 'echo "Installation stopped at line $LINENO." >&2' ERR
-sha256sum -c tested
-sha256sum -c sums
-grep -q '^TRIAL_PASSED' serial.log || fail "No successful rehearsal."
-boot_id=$(jq -er '.volumes[] | select(.name=="boot") | .uuid' stage/etc/usb-root.json)
+verify_tested_trial || fail "Rehearsal missing or out of date."
+manifest=$(sha256sum sums)
+boot_files=$(sha256sum custom.cfg initramfs-linux-usbroot.img)
+verify_trial_mounts || fail "Enrolled mounts changed."
 root_id=$(jq -er '.volumes[] | select(.name=="root") | .uuid' stage/etc/usb-root.json)
-[[ $(findmnt -no UUID -M /boot) == "$boot_id" && $(findmnt -no UUID -M /) == "$root_id" ]] || fail "Mounts changed."
 [[ -s /boot/initramfs-linux.img && -f /boot/grub/grub.cfg && ! -L /boot/grub ]] || fail "Normal boot files missing."
 grep -Eq '^[[:space:]]*source .*custom[.]cfg' /boot/grub/grub.cfg || fail "GRUB does not include custom.cfg."
 grep -Eq '^[[:space:]]*initrd[[:space:]].*initramfs-linux[.]img' /boot/grub/grub.cfg || fail "Normal initramfs missing from menu."
@@ -41,7 +42,10 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 install -m600 custom.cfg initramfs-linux-usbroot.img "$temp/"
-(cd "$temp" && sha256sum -c "$OLDPWD/sums")
+(cd "$temp" && printf '%s\n' "$boot_files" | sha256sum -c -)
+verify_tested_trial || fail "Rehearsal changed during installation."
+printf '%s\n' "$manifest" | sha256sum -c -
+verify_trial_mounts || fail "Enrolled mounts changed during installation."
 grub-script-check "$temp/custom.cfg"
 ln -T "$temp/initramfs-linux-usbroot.img" "$img"
 sync -f /boot
