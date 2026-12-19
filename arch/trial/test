@@ -7,14 +7,24 @@ cd "$(dirname "$0")/../.."
 repo=$PWD
 source arch/test/qemu.sh
 stage=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/usb-root/last-trial")
-(cd "$stage" && sha256sum -c sums)
 # Invalidate earlier success before starting another rehearsal.
 : >"$stage/tested"
+(cd "$stage" && sha256sum -c sums)
 profile=$stage/stage/etc/usb-root.json
 kernel=/usr/lib/modules/$(uname -r)/vmlinuz
 work=$(mktemp -d /tmp/usbtrial.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
+# Run jq directly so a parser failure cannot look like an empty loop.
+trial_volumes() {
+    jq -ers '
+        if length != 1 or (.[0].volumes | type) != "array" or
+           (.[0].volumes | map(.name) | sort) != ["boot","efi","home","root"]
+        then error("expected exactly boot, efi, home and root") end
+        | .[0].volumes[] | [.name,.uuid,.start,.sectors] | @tsv
+    ' "$profile"
+}
+trial_volumes > volumes.tsv
 mkdir tree
 cat >config <<'CONF'
 HOOKS=(base systemd)
@@ -32,7 +42,8 @@ echo "UUID=$swap_id none swap defaults 0 0" >tree/etc/fstab
 install -m755 "$repo/arch/trial/session" tree/probe
 sed 's/^Wants=.*/Requires=systemd-udevd.service local-fs.target boot-efi.mount/;s/^After=.*/After=systemd-udevd.service local-fs.target boot-efi.mount/' "$repo/arch/test/probe.service" > tree/usr/lib/systemd/system/probe.service
 tar --owner=0 --group=0 -cf tree.tar -C tree .
-truncate -s "$(($(jq .sectors "$profile") * 512))" disk.raw
+disk_bytes=$(($(jq .sectors "$profile") * 512))
+truncate -s "$disk_bytes" disk.raw
 {
     echo 'label: gpt'
     echo "label-id: $(jq -r .gpt "$profile")"
@@ -57,7 +68,7 @@ while read -r name id start sectors; do
         *) mke2fs -Fqt ext4 -U "$id" "$name.fs" ;;
     esac
     dd if="$name.fs" of=disk.raw bs=1M seek="$((start*512))B" conv=notrunc,sparse status=none
-done < <(jq -r '.volumes[]|[.name,.uuid,.start,.sectors]|@tsv' "$profile")
+done < volumes.tsv
 stick="usb-storage,id=stick,drive=media,serial=$(jq -r .serial "$profile"),write-cache=off"
 log="$stage/serial.log"
 : >"$log"
@@ -77,8 +88,16 @@ log="$stage/serial.log"
 grep '^TRIAL' "$log"
 grep -q TRIAL_PASSED "$log"
 if grep -Eq 'EXT4-fs error|Aborting journal|Buffer I/O error on dev dm-|FAT-fs .*error' "$log"; then exit 1; fi
-while read -r name start; do
-    dd if=disk.raw of=after.fs bs=1M skip="$((start*512))B" count="$(stat -c %s "$name.fs")B" status=none
+trial_volumes > after.tsv
+cmp volumes.tsv after.tsv
+[[ $(stat -c %s disk.raw) == "$disk_bytes" ]] || { echo "Trial disk size changed" >&2; exit 1; }
+checked=0
+while read -r name _ start _; do
+    bytes=$(stat -c %s "$name.fs")
+    dd if=disk.raw of=after.fs bs=1M skip="$((start*512))B" count="${bytes}B" status=none
+    [[ $(stat -c %s after.fs) == "$bytes" ]] || { echo "Short read for $name" >&2; exit 1; }
     if [[ $name == efi ]]; then fsck.fat -n after.fs; else e2fsck -fn after.fs; fi
-done < <(jq -r '.volumes[]|[.name,.start]|@tsv' "$profile")
+    ((++checked))
+done < after.tsv
+(( checked == 4 )) || { echo "Expected four filesystem checks" >&2; exit 1; }
 (cd "$stage" && sha256sum -c sums && sha256sum sums > tested)

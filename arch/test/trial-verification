@@ -1,0 +1,66 @@
+#!/usr/bin/bash
+# Exercise the real disk builder and offline checks with a simulated VM.
+set -euo pipefail
+(( EUID != 0 ))
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d /tmp/trial-verification.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+export XDG_STATE_HOME=$work
+mkdir -p "$work"/{arch/trial,arch/test,usb-root,stage/etc}
+cp arch/trial/{test,session} "$work/arch/trial/"
+cp arch/test/{probe.service,qemu.sh} "$work/arch/test/"
+cd "$work"
+echo "$work" > usb-root/last-trial
+echo 'test kernel arguments' > args
+sha256sum args > sums
+cat > profile.json <<'JSON'
+{"serial":"LAB0001","sectors":1048576,"gpt":"12345678-1111-2222-3333-444444444444","volumes":[
+  {"name":"root","number":1,"start":2048,"sectors":393216,"uuid":"11223344-1111-2222-3333-444444444444"},
+  {"name":"home","number":2,"start":395264,"sectors":131072,"uuid":"55667788-1111-2222-3333-444444444444"},
+  {"name":"boot","number":3,"start":526336,"sectors":131072,"uuid":"66778899-1111-2222-3333-444444444444"},
+  {"name":"efi","number":4,"start":657408,"sectors":131072,"uuid":"ABCD-1234"}
+]}
+JSON
+cat >> arch/test/qemu.sh <<'STUB'
+mkinitcpio() {
+    mkdir -p tree/{etc,usr/bin,usr/lib/systemd/system}
+}
+sleep() { [[ $1 == 5 ]] || command sleep "$1"; }
+qemu=(bash "$repo/guest")
+STUB
+cat > guest <<'GUEST'
+set -eu
+stage=$XDG_STATE_HOME
+{
+    echo TRIAL_READY
+    echo TRIAL_PAUSED
+    echo TRIAL_PASSED
+} > "$stage/serial.log"
+cat >/dev/null
+profile=$stage/stage/etc/usb-root.json
+case $fault in
+    malformed) echo '{' > "$profile" ;;
+    missing) jq 'del(.volumes[3])' "$stage/profile.json" > "$profile" ;;
+    duplicate) jq '.volumes[3].name="boot"' "$stage/profile.json" > "$profile" ;;
+    changed) jq '.volumes[0].start+=1' "$stage/profile.json" > "$profile" ;;
+    short) truncate -s 380M disk.raw ;;
+    ext4) dd if=/dev/zero of=disk.raw bs=1M seek=257 count=1 conv=notrunc status=none ;;
+    fat) dd if=/dev/zero of=disk.raw bs=1M seek=321 count=1 conv=notrunc status=none ;;
+esac
+GUEST
+export fault
+for fault in clean malformed missing duplicate changed short ext4 fat; do
+    cp profile.json stage/etc/usb-root.json
+    if [[ $fault != clean ]]; then sha256sum sums > tested; fi
+    : > serial.log
+    result=0
+    timeout 15 bash arch/trial/test >run.log 2>&1 || result=$?
+    grep -qx TRIAL_PASSED serial.log || { cat run.log; exit 1; }
+    if [[ $fault == clean ]]; then
+        (( result == 0 )) || { cat run.log; exit 1; }
+        sha256sum -c tested
+    else
+        (( result != 0 )) && [[ ! -s tested ]] || { cat run.log; exit 1; }
+    fi
+    echo "PASS $fault"
+done
