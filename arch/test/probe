@@ -1,6 +1,8 @@
 #!/usr/bin/busybox sh
 set -eu
 b=/usr/bin/busybox
+$b grep -qw usbroot_fixture=1 /proc/cmdline
+$b grep -q QEMU /sys/class/dmi/id/sys_vendor
 mount -o remount,rw /
 mount /dev/mapper/usbroot-home /home
 cg=/sys/fs/cgroup/user.slice
@@ -22,6 +24,38 @@ exec 3>/record 4>/home/record
 echo before >&3
 echo before >&4
 $b sync
+
+# Fail just the path while a second disk claims the enrolled serial.
+seq=$($b cat /sys/block/sda/diskseq)
+link=$($b readlink -f /dev/mapper/usbroot-link)
+id=$($b cat "/sys/block/${link##*/}/dev")
+disk=/dev/mapper/usbroot-disk
+$b dd if="$disk" of=/run/expected bs=4096 count=1 iflag=direct
+echo PROBE_CONNECTED
+until [ -b /dev/sdb ]; do $b sleep 0.1; done
+dmsetup message usbroot-disk 0 fail_path "$link"
+$b dd if="$disk" of=/run/read bs=4096 count=1 iflag=direct &
+reader=$!
+until $b grep -Eq '^degraded .*\((ambiguous USB identity|GPT mismatch)\)' /run/usb-root/state; do
+    $b sleep 0.1
+done
+until $b grep -qx 'frozen 1' "$cg/cgroup.events"; do $b sleep 0.1; done
+dmsetup status usbroot-disk | $b grep -F " $id F "
+until $b grep -q '^State:.*D' "/proc/$reader/status"; do
+    [ -d "/proc/$reader" ] || exit 1
+    $b sleep 0.1
+done
+[ ! -s /run/read ]
+echo PROBE_PATH_QUEUED
+wait "$reader"
+until $b grep -qx online /run/usb-root/state; do $b sleep 0.1; done
+until $b grep -qx 'frozen 0' "$cg/cgroup.events"; do $b sleep 0.1; done
+[ "$seq" = "$($b cat /sys/block/sda/diskseq)" ]
+dmsetup status usbroot-disk | $b grep -F " $id A "
+[ "$($b wc -c < /run/read)" = 4096 ]
+cmp /run/expected /run/read
+echo PROBE_PATH_RECOVERED
+
 echo PROBE_READY
 until $b grep -qx "frozen 1" "$cg/cgroup.events"; do $b sleep 0.1; done
 tick=$($b wc -c < /run/tick)

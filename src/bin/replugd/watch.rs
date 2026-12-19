@@ -12,6 +12,7 @@ const DISK: &str = "usbroot-disk";
 const RUNTIME: &str = "/run/usb-root";
 const FREEZE: &str = "/cg/user.slice/cgroup.freeze";
 const INTERVAL: Duration = Duration::from_millis(150);
+const PATH_CHECK_TICKS: usize = 6;
 
 fn prepare() -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(RUNTIME)?;
@@ -60,7 +61,7 @@ fn node(name: &str) -> Result<String> {
 fn create(profile: &Profile, disk: &Disk) -> Result<String> {
     dm(&["create", LINK, "--table", &linear(profile, disk)])?;
     ensure!(
-        disk.present(),
+        disk.present()?,
         "disk changed before activating the root map"
     );
     let link = node(LINK)?;
@@ -90,7 +91,7 @@ fn state(message: &str) {
     }
 }
 
-fn wait_disk(profile: &Profile, recovering: bool) -> Disk {
+fn wait_disk(profile: &Profile, recovering: Option<&str>) -> Disk {
     let mut last_error = String::new();
     loop {
         match profile.candidate() {
@@ -99,8 +100,8 @@ fn wait_disk(profile: &Profile, recovering: bool) -> Disk {
             Err(error) => {
                 let reason = error.to_string();
                 if reason != last_error {
-                    if recovering {
-                        state(&format!("waiting ({reason})"));
+                    if let Some(status) = recovering {
+                        state(&format!("{status} ({reason})"));
                     }
                     eprintln!("USB root verification pending: {error}");
                     last_error = reason;
@@ -111,56 +112,148 @@ fn wait_disk(profile: &Profile, recovering: bool) -> Disk {
     }
 }
 
-fn reconnect(profile: &Profile, link: &str) -> Result<Disk> {
-    loop {
-        let disk = wait_disk(profile, true);
-        let load = dm(&["reload", LINK, "--table", &linear(profile, &disk)]);
-        if !disk.present() {
-            // The inactive table has pinned a block device. A reused sdX
-            // must never become active based on the previous disk's checks.
+// Only accept the single group and single round-robin path created above.
+// The group and path have separate status flags. Only the latter tracks failure.
+fn path_active(status: &str, expected: &str) -> Result<bool> {
+    let fields: Vec<_> = status.split_whitespace().collect();
+    let ["0", _, "multipath", "2", _, _, "0", "1", "1", group @ ..] = fields.as_slice() else {
+        anyhow::bail!("unexpected multipath status");
+    };
+    let ["A" | "E", "0", "1", "0", dev, flag, _] = group else {
+        anyhow::bail!("unexpected multipath group");
+    };
+    ensure!(*dev == expected, "unexpected multipath device");
+    match *flag {
+        "A" => Ok(true),
+        "F" => Ok(false),
+        _ => anyhow::bail!("unknown path state"),
+    }
+}
+
+fn active(link_id: &str) -> Result<bool> {
+    let output = Command::new("/usr/bin/dmsetup")
+        .env_clear()
+        .args(["--noudevsync", "--noflush", "status", DISK])
+        .output()?;
+    ensure!(output.status.success(), "dmsetup status failed");
+    path_active(std::str::from_utf8(&output.stdout)?, link_id)
+}
+
+enum Health {
+    Online,
+    Removed,
+    Failed,
+    Unknown(&'static str),
+}
+
+fn health(disk: &Disk, link_id: &str) -> Health {
+    // Recheck diskseq after the subprocess, in case USB changed under it.
+    let path = active(link_id);
+    match disk.present() {
+        Ok(false) => Health::Removed,
+        Err(_) => Health::Unknown("degraded (disk sequence unavailable)"),
+        Ok(true) => match path {
+            Ok(true) => Health::Online,
+            Ok(false) => Health::Failed,
+            Err(_) => Health::Unknown("degraded (path status unavailable)"),
+        },
+    }
+}
+
+fn reconnect(profile: &Profile, link: &str, disk: &mut Disk, reason: &str) -> Result<()> {
+    let candidate = wait_disk(profile, Some(reason));
+    // A path failure alone needs no table swap. In either case wait_disk
+    // has rechecked the profile, including the on-disk identifiers.
+    if candidate != *disk {
+        let load = dm(&["reload", LINK, "--table", &linear(profile, &candidate)]);
+        if !matches!(candidate.present(), Ok(true)) {
+            // Never activate a pinned device after reuse or an uncertain read.
             if load.is_ok() {
                 dm(&["clear", LINK])?;
             }
-            continue;
+            return Ok(());
         }
         load?;
         dm(&["suspend", "--noflush", LINK])?;
         dm(&["resume", LINK])?;
-        dm(&["message", DISK, "0", "reinstate_path", link])?;
-        if disk.present() {
-            return Ok(disk);
-        }
+        *disk = candidate;
     }
+    if matches!(disk.present(), Ok(true)) {
+        dm(&["message", DISK, "0", "reinstate_path", link])?;
+    }
+    Ok(())
 }
 
 pub fn run(profile: Profile) -> Result<()> {
     prepare()?;
-    let mut disk = wait_disk(&profile, false);
+    let mut disk = wait_disk(&profile, None);
     let link = create(&profile, &disk)?;
+    let name = link.trim_start_matches("/dev/");
+    let link_id = fs::read_to_string(format!("/sys/class/block/{name}/dev"))?;
     rustix::process::chroot(RUNTIME)?;
     env::set_current_dir("/")?;
+    let mut owned = false;
+    let mut last_state = "";
     loop {
-        state("online");
-        while disk.present() {
-            thread::sleep(INTERVAL);
-        }
-        // Never thaw a session that was already frozen by someone else.
-        let owned = fs::read_to_string(FREEZE).is_ok_and(|s| s.trim() == "0")
-            && fs::write(FREEZE, "1").is_ok();
-        state(if owned {
-            "waiting (freeze requested)"
-        } else {
-            "waiting"
-        });
-        disk = match reconnect(&profile, &link) {
-            Ok(device) => device,
-            Err(error) => {
-                state("recovery failed");
-                return Err(error);
+        let status = health(&disk, link_id.trim());
+        let message = match status {
+            Health::Online => {
+                // A successful reinstate command alone is insufficient to thaw.
+                if owned {
+                    fs::write(FREEZE, "0")?;
+                    owned = false;
+                }
+                "online"
             }
+            Health::Unknown(message) => message,
+            Health::Failed => "degraded (path failed)",
+            Health::Removed => "waiting",
         };
-        if owned {
-            fs::write(FREEZE, "0")?;
+        if last_state != message {
+            state(message);
+            last_state = message;
         }
+        match status {
+            Health::Online => {
+                // Check removal frequently without starting dmsetup on every tick.
+                for _ in 0..PATH_CHECK_TICKS {
+                    thread::sleep(INTERVAL);
+                    if !matches!(disk.present(), Ok(true)) {
+                        break;
+                    }
+                }
+            }
+            Health::Unknown(_) => thread::sleep(INTERVAL),
+            Health::Removed | Health::Failed => {
+                // Never thaw a session that was already frozen by someone else.
+                if !owned {
+                    owned = fs::read_to_string(FREEZE).is_ok_and(|s| s.trim() == "0")
+                        && fs::write(FREEZE, "1").is_ok();
+                }
+                if let Err(error) = reconnect(&profile, &link, &mut disk, message) {
+                    state("recovery failed");
+                    return Err(error);
+                }
+                thread::sleep(INTERVAL);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_active;
+
+    #[test]
+    fn checks_the_expected_path_independently_of_group_state() {
+        let up = "0 524288 multipath 2 0 0 0 1 1 A 0 1 0 253:0 A 0";
+        let down = "0 524288 multipath 2 0 0 0 1 1 E 0 1 0 253:0 F 1";
+        assert!(path_active(up, "253:0").unwrap());
+        assert!(!path_active(down, "253:0").unwrap());
+        assert!(path_active(up, "253:1").is_err());
+        assert!(path_active("253:0 A", "253:0").is_err());
+        assert!(path_active(&up.replace("253:0 A", "253:0 X"), "253:0").is_err());
+        assert!(!path_active(&down.replace("E 0", "A 0"), "253:0").unwrap());
+        assert!(path_active(&format!("{up}\n{up}"), "253:0").is_err());
     }
 }

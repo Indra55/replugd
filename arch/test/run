@@ -68,19 +68,26 @@ if [[ ${1:-} == --spare ]]; then
 fi
 boot prepare 'rdinit=/prepare usbroot_fixture=1' </dev/null
 grep FIXTURE_PREPARED prepare.log
+wrong=usb-storage,id=wrong,drive=decoy,serial=LAB0001,write-cache=off
 {
+    wait_for session.log PROBE_CONNECTED
+    echo "device_add $wrong"
+    wait_for session.log PROBE_PATH_QUEUED
+    echo 'device_del wrong'
     wait_for session.log PROBE_READY
     echo 'device_del stick'
     wait_for session.log PROBE_FROZEN
     echo "Session frozen. Checking a second disk with the same serial." >&2
-    echo "device_add usb-storage,id=wrong,drive=decoy,serial=LAB0001,write-cache=off"
+    echo "device_add $wrong"
     wait_for session.log PROBE_REJECTED
     sleep 3
     echo "device_del wrong"
     sleep 2
     if grep -q PROBE_RESUMED session.log; then exit 1; fi
     echo "device_add $stick"
-} | boot session 'usbroot=1 systemd.gpt_auto=no noresume root=/dev/mapper/usbroot-root rootfstype=ext4 rw systemd.firstboot=no systemd.unit=probe.service'
+} | boot session 'usbroot=1 usbroot_fixture=1 systemd.gpt_auto=no noresume root=/dev/mapper/usbroot-root rootfstype=ext4 rw systemd.firstboot=no systemd.unit=probe.service'
+grep PROBE_PATH_QUEUED session.log
+grep PROBE_PATH_RECOVERED session.log
 grep PROBE_RESUMED session.log
 grep PROBE_REJECTED session.log
 cmp -n 268435456 decoy.raw /dev/zero

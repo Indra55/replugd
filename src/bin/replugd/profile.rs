@@ -259,23 +259,32 @@ impl Profile {
                 sequence: value(item.path().join("diskseq"))?.parse()?,
             };
             self.matches(&item.path(), &disk.name)?;
-            ensure!(disk.present(), "disk changed during verification");
+            ensure!(disk.present()?, "disk changed during verification");
             found = Some(disk);
         }
         Ok(found)
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Disk {
     pub name: String,
     sequence: u64,
 }
 impl Disk {
-    pub fn present(&self) -> bool {
-        value(format!("/sys/block/{}/diskseq", self.name))
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            == Some(self.sequence)
+    pub fn present(&self) -> Result<bool> {
+        self.present_at(&Path::new("/sys/block").join(&self.name))
+    }
+
+    fn present_at(&self, device: &Path) -> Result<bool> {
+        match fs::read_to_string(device.join("diskseq")) {
+            Ok(seq) => Ok(seq.trim().parse::<u64>()? == self.sequence),
+            // A missing attribute on a visible disk is an observation failure.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !device.try_exists()? => {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
@@ -285,6 +294,26 @@ mod tests {
 
     fn fixture() -> Profile {
         serde_json::from_str(include_str!("../../../arch/test/profile.json")).unwrap()
+    }
+
+    #[test]
+    fn distinguishes_removal_and_reuse_from_unreadable_diskseq() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = dir.path().join("sda");
+        let disk = Disk {
+            name: "sda".into(),
+            sequence: 7,
+        };
+        assert!(!disk.present_at(&device).unwrap());
+        fs::create_dir(&device).unwrap();
+        assert!(disk.present_at(&device).is_err());
+        let seq = device.join("diskseq");
+        fs::write(&seq, "invalid").unwrap();
+        assert!(disk.present_at(&device).is_err());
+        fs::write(&seq, "7\n").unwrap();
+        assert!(disk.present_at(&device).unwrap());
+        fs::write(&seq, "8\n").unwrap();
+        assert!(!disk.present_at(&device).unwrap());
     }
 
     #[test]

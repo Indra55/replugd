@@ -10,7 +10,9 @@ mounted filesystems
                 └─ USB disk
 ```
 
-When the disk disappears, the watcher requests a freeze of `user.slice`. System services may still write. The [identity checks](../src/bin/replugd/profile.rs) cover USB serial, capacity, sector size, cache policy, GPT ID, partition geometry and filesystem IDs. The watcher rechecks the kernel disk sequence before switching paths. It releases only a freeze it requested.
+The watcher checks the kernel disk sequence every 150 ms and polls the single multipath path every six ticks during normal operation. These intervals exclude command and scheduling delays. A missing or replaced disk triggers `waiting`. A failed path on a still-visible disk triggers `degraded (path failed)`. If the disk sequence or path status cannot be read, the watcher reports `degraded` and retries the observation.
+
+On confirmed removal or path failure the watcher requests a freeze of `user.slice`. System services may still write. The [identity checks](../src/bin/replugd/profile.rs) cover USB serial, capacity, sector size, cache policy, GPT ID, partition geometry and filesystem IDs. The watcher repeats them even when the disk sequence is unchanged. It checks that the expected path is active and the disk sequence still matches before releasing a freeze it requested.
 
 A mismatch leaves I/O queued. A failed map operation can stop recovery. Detection time depends on the USB stack. Five seconds is a test interval. There is no write replay log or protection against an altered clone.
 
@@ -23,7 +25,9 @@ Use the running kernel's installed image and modules, Rust with Cargo, jq, syste
 ./arch/test/run --spare
 ```
 
-The first test builds the package and boots three guests to provision, disconnect and inspect a synthetic disk. The second exercises the spare probe with correct and incorrect media. Neither passes through physical disks.
+The first test builds the package and boots three guests to provision, exercise and inspect a synthetic disk. It fails the path with the disk attached and a duplicate serial present. A direct read must stay blocked until the decoy leaves, then return the original 4 KiB with an unchanged disk sequence. The test also disconnects the virtual USB disk, rejects the decoy and verifies both filesystems offline. Look for `PROBE_PATH_QUEUED`, `PROBE_PATH_RECOVERED` and `FIXTURE_VERIFIED`.
+
+The second test exercises the spare probe with correct and incorrect media. Neither test passes through physical disks.
 
 ## Rust tests
 
