@@ -1,16 +1,19 @@
 //! The initrd owns setup. After switch_root everything used to reconnect
 //! lives under /run, including dmsetup and its dynamic loader.
+mod freeze;
+mod supervisor;
 use super::profile::{Disk, Profile};
 use anyhow::{Result, ensure};
 use rustix::mount::mount_bind;
 use std::{
     env, fs, os::unix::fs::DirBuilderExt, path::Path, process::Command, thread, time::Duration,
 };
+use supervisor::Session;
+pub(super) use supervisor::monitor;
 
 const LINK: &str = "usbroot-link";
 const DISK: &str = "usbroot-disk";
 const RUNTIME: &str = "/run/usb-root";
-const FREEZE: &str = "/cg/user.slice/cgroup.freeze";
 const INTERVAL: Duration = Duration::from_millis(150);
 const PATH_CHECK_TICKS: usize = 6;
 
@@ -160,83 +163,108 @@ fn health(disk: &Disk, link_id: &str) -> Health {
     }
 }
 
-fn reconnect(profile: &Profile, link: &str, disk: &mut Disk, reason: &str) -> Result<()> {
-    let candidate = wait_disk(profile, Some(reason));
-    // A path failure alone needs no table swap. In either case wait_disk
-    // has rechecked the profile, including the on-disk identifiers.
-    if candidate != *disk {
-        let load = dm(&["reload", LINK, "--table", &linear(profile, &candidate)]);
-        if !matches!(candidate.present(), Ok(true)) {
-            // Never activate a pinned device after reuse or an uncertain read.
-            if load.is_ok() {
-                dm(&["clear", LINK])?;
-            }
-            return Ok(());
+fn suspended(link: &str) -> Result<bool> {
+    let name = link.trim_start_matches("/dev/");
+    match fs::read_to_string(format!("/sys/class/block/{name}/dm/suspended"))?.trim() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => anyhow::bail!("unknown link suspension state"),
+    }
+}
+
+fn reconnect(session: &Session, candidate: &Disk, reload: bool) -> Result<()> {
+    session.check_maps()?;
+    if reload {
+        // Always replace any inactive table left by an interrupted attempt.
+        dm(&[
+            "reload",
+            LINK,
+            "--table",
+            &linear(&session.profile, candidate),
+        ])?;
+        ensure!(candidate.present()?, "disk changed after reload");
+        if !suspended(&session.link)? {
+            dm(&["suspend", "--noflush", LINK])?;
         }
-        load?;
-        dm(&["suspend", "--noflush", LINK])?;
+        // Leave the link suspended if the disk vanished. Only a newly
+        // verified candidate and fresh table can resume it on the next try.
+        ensure!(candidate.present()?, "disk changed while suspended");
         dm(&["resume", LINK])?;
-        *disk = candidate;
     }
-    if matches!(disk.present(), Ok(true)) {
-        dm(&["message", DISK, "0", "reinstate_path", link])?;
-    }
+    ensure!(!suspended(&session.link)?, "link still suspended");
+    let name = session.link.trim_start_matches("/dev/");
+    let backing = format!("/sys/class/block/{name}/slaves/{}", candidate.name);
+    ensure!(
+        Path::new(&backing).exists() && candidate.present()?,
+        "backing disk changed"
+    );
+    dm(&["message", DISK, "0", "reinstate_path", &session.link])?;
     Ok(())
+}
+
+fn recover(session: &mut Session, reason: &str, mut reload: bool) {
+    state(reason);
+    if let Err(error) = freeze::request() {
+        eprintln!("Cannot freeze user.slice: {error}");
+    }
+    loop {
+        let candidate = wait_disk(&session.profile, Some(reason));
+        reload |= candidate != session.disk;
+        match reconnect(session, &candidate, reload) {
+            Ok(()) => {
+                session.disk = candidate;
+                return;
+            }
+            Err(error) => {
+                state(&format!("waiting ({error})"));
+                reload = true;
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
 }
 
 pub fn run(profile: Profile) -> Result<()> {
     prepare()?;
-    let mut disk = wait_disk(&profile, None);
+    let disk = wait_disk(&profile, None);
     let link = create(&profile, &disk)?;
-    let name = link.trim_start_matches("/dev/");
-    let link_id = fs::read_to_string(format!("/sys/class/block/{name}/dev"))?;
     rustix::process::chroot(RUNTIME)?;
     env::set_current_dir("/")?;
-    let mut owned = false;
-    let mut last_state = "";
+    supervisor::supervise(profile, disk, link)
+}
+
+fn watch(mut session: Session, restarting: bool) -> Result<()> {
+    if restarting {
+        recover(&mut session, "waiting (rechecking maps)", true);
+    }
+    let mut online = false;
     loop {
-        let status = health(&disk, link_id.trim());
-        let message = match status {
+        match health(&session.disk, &session.link_id) {
             Health::Online => {
-                // A successful reinstate command alone is insufficient to thaw.
-                if owned {
-                    fs::write(FREEZE, "0")?;
-                    owned = false;
+                if !online {
+                    if let Err(error) = freeze::release() {
+                        state(&format!("waiting (thaw: {error})"));
+                        thread::sleep(INTERVAL);
+                        continue;
+                    }
+                    state("online");
+                    online = true;
                 }
-                "online"
-            }
-            Health::Unknown(message) => message,
-            Health::Failed => "degraded (path failed)",
-            Health::Removed => "waiting",
-        };
-        if last_state != message {
-            state(message);
-            last_state = message;
-        }
-        match status {
-            Health::Online => {
                 // Check removal frequently without starting dmsetup on every tick.
                 for _ in 0..PATH_CHECK_TICKS {
                     thread::sleep(INTERVAL);
-                    if !matches!(disk.present(), Ok(true)) {
+                    if !matches!(session.disk.present(), Ok(true)) {
                         break;
                     }
                 }
+                continue;
             }
-            Health::Unknown(_) => thread::sleep(INTERVAL),
-            Health::Removed | Health::Failed => {
-                // Never thaw a session that was already frozen by someone else.
-                if !owned {
-                    owned = fs::read_to_string(FREEZE).is_ok_and(|s| s.trim() == "0")
-                        && fs::write(FREEZE, "1").is_ok();
-                }
-                if let Err(error) = reconnect(&profile, &link, &mut disk, message) {
-                    state("recovery failed");
-                    return Err(error);
-                }
-                thread::sleep(INTERVAL);
-            }
+            Health::Unknown(message) => state(message),
+            Health::Removed => recover(&mut session, "waiting", true),
+            Health::Failed => recover(&mut session, "degraded (path failed)", false),
         }
+        online = false;
+        thread::sleep(INTERVAL);
     }
 }
 

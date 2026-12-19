@@ -2,7 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 (( EUID != 0 ))
-[[ $# == 0 || ( $# == 1 && $1 == --spare ) ]] || exit 2
+[[ $# == 0 || ( $# == 1 && ( $1 == --spare || $1 == --recovery ) ) ]] || exit 2
+export FIXTURE_MODE=${1:-}
 work=$(mktemp -d /tmp/usb-root.XXXXXXXX)
 cleanup() {
     if (( $? != 0 )); then
@@ -32,7 +33,7 @@ truncate -s 256M disk.raw
 truncate -s 256M decoy.raw
 stick=usb-storage,id=stick,drive=media,serial=LAB0001,write-cache=off
 boot() {
-    timeout 90 "${qemu[@]}" -m 768M -serial "file:$1.log" \
+    timeout "${3:-90}" "${qemu[@]}" -m 768M -serial "file:$1.log" \
         -kernel "/usr/lib/modules/$(uname -r)/vmlinuz" -initrd test.img \
         -append "console=ttyS0 panic=1 systemd.log_target=console loglevel=7 $2" \
         -blockdev driver=raw,node-name=decoy,file.driver=file,file.filename=decoy.raw \
@@ -68,28 +69,47 @@ if [[ ${1:-} == --spare ]]; then
 fi
 boot prepare 'rdinit=/prepare usbroot_fixture=1' </dev/null
 grep FIXTURE_PREPARED prepare.log
-wrong=usb-storage,id=wrong,drive=decoy,serial=LAB0001,write-cache=off
-{
-    wait_for session.log PROBE_CONNECTED
-    echo "device_add $wrong"
-    wait_for session.log PROBE_PATH_QUEUED
-    echo 'device_del wrong'
-    wait_for session.log PROBE_READY
-    echo 'device_del stick'
-    wait_for session.log PROBE_FROZEN
-    echo "Session frozen. Checking a second disk with the same serial." >&2
-    echo "device_add $wrong"
-    wait_for session.log PROBE_REJECTED
-    sleep 3
-    echo "device_del wrong"
-    sleep 2
-    if grep -q PROBE_RESUMED session.log; then exit 1; fi
-    echo "device_add $stick"
-} | boot session 'usbroot=1 usbroot_fixture=1 systemd.gpt_auto=no noresume root=/dev/mapper/usbroot-root rootfstype=ext4 rw systemd.firstboot=no systemd.unit=probe.service'
-grep PROBE_PATH_QUEUED session.log
-grep PROBE_PATH_RECOVERED session.log
+args='usbroot=1 usbroot_fixture=1 systemd.gpt_auto=no noresume root=/dev/mapper/usbroot-root rootfstype=ext4 rw systemd.firstboot=no systemd.unit=probe.service'
+if [[ $FIXTURE_MODE == --recovery ]]; then
+    {
+        for step in reload suspend resume message thaw; do
+            wait_for session.log "DROP_$step" PROBE_ERROR
+            echo 'device_del stick'
+            wait_for session.log "RETURN_$step" PROBE_ERROR
+            echo "device_add $stick"
+            wait_for session.log "SECOND_DROP_$step" PROBE_ERROR
+            echo 'device_del stick'
+            wait_for session.log "RETRY_$step" PROBE_ERROR
+            echo "device_add $stick"
+            wait_for session.log "RECOVERED_$step" PROBE_ERROR
+            echo "Recovered after $step" >&2
+        done
+    } | boot session "$args" 240
+    grep PROBE_FOREIGN_FREEZE session.log
+else
+    wrong=usb-storage,id=wrong,drive=decoy,serial=LAB0001,write-cache=off
+    {
+        wait_for session.log PROBE_CONNECTED
+        echo "device_add $wrong"
+        wait_for session.log PROBE_PATH_QUEUED
+        echo 'device_del wrong'
+        wait_for session.log PROBE_READY
+        echo 'device_del stick'
+        wait_for session.log PROBE_FROZEN
+        echo "Session frozen. Checking a second disk with the same serial." >&2
+        echo "device_add $wrong"
+        wait_for session.log PROBE_REJECTED
+        sleep 3
+        echo "device_del wrong"
+        sleep 2
+        if grep -q PROBE_RESUMED session.log; then exit 1; fi
+        echo "device_add $stick"
+    } | boot session "$args"
+    grep PROBE_PATH_QUEUED session.log
+    grep PROBE_PATH_RECOVERED session.log
+    grep PROBE_REJECTED session.log
+fi
 grep PROBE_RESUMED session.log
-grep PROBE_REJECTED session.log
 cmp -n 268435456 decoy.raw /dev/zero
 if grep -Eq "EXT4-fs error|Aborting journal|Buffer I/O error on dev dm-" session.log; then exit 1; fi
 boot verify 'rdinit=/prepare usbroot_fixture=1 verify=1' </dev/null

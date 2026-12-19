@@ -266,7 +266,7 @@ impl Profile {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disk {
     pub name: String,
     sequence: u64,

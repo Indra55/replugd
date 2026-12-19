@@ -1,0 +1,71 @@
+#!/usr/bin/busybox sh
+# Only the disposable fixture installs this probe and the dmsetup wrapper.
+set -eu
+b=/usr/bin/busybox
+$b grep -qw usbroot_fixture=1 /proc/cmdline
+$b grep -q QEMU /sys/class/dmi/id/sys_vendor
+mount -o remount,rw /
+mount /dev/mapper/usbroot-home /home
+cg=/sys/fs/cgroup/user.slice
+$b mkdir -p "$cg"
+r=/run/usb-root
+cd "$r"
+trap 'echo PROBE_ERROR; $b cat state' EXIT
+$b cp "$b" /usr/bin/mount usr/bin/
+$b cp /usr/lib/libcrypt.so.2 /usr/lib/libmount.so.1 /usr/lib/libblkid.so.1 /usr/lib/libsystemd.so.0 usr/lib/
+$b mkdir real
+$b cp usr/bin/dmsetup real/
+$b cp /usr/bin/fault-dmsetup usr/bin/inject
+$b mv usr/bin/inject usr/bin/dmsetup
+echo before >/record
+echo before >/home/record
+$b sync
+
+wait_for_state() {
+    until $b grep -q "$1" state; do $b sleep 0.1; done
+}
+for step in reload suspend resume message thaw; do
+    wait_for_state '^online$'
+    worker=$($b cat worker)
+    echo "$step" >step
+    echo "DROP_$step"
+    until $b grep -qx 'frozen 1' "$cg/cgroup.events"; do $b sleep 0.1; done
+    echo "RETURN_$step"
+    until [ -e paused ]; do
+        if [ -s error ]; then $b cat error; exit 1; fi
+        $b sleep 0.1
+    done
+    [ -e failed ]
+    [ "$worker" = "$($b cat worker)" ]
+    $b grep -qx 'frozen 1' "$cg/cgroup.events"
+    echo "SECOND_DROP_$step"
+    for device in /sys/block/sd*; do
+        while [ -e "$device" ]; do $b sleep 0.1; done
+    done
+    kill -KILL "$worker"
+    wait_for_state 'watcher exited'
+    $b rm step paused failed
+    wait_for_state 'rechecking maps'
+    [ "$worker" != "$($b cat worker)" ]
+    $b grep -qx 'frozen 1' "$cg/cgroup.events"
+    echo "RETRY_$step"
+    wait_for_state '^online$'
+    $b grep -qx '0' "$cg/cgroup.freeze"
+    echo "RECOVERED_$step"
+done
+# A pre-existing freeze must remain owned by its original requester.
+echo 1 > "$cg/cgroup.freeze"
+kill -KILL "$($b cat worker)"
+wait_for_state 'watcher exited'
+wait_for_state '^online$'
+$b grep -qx '1' "$cg/cgroup.freeze"
+echo 0 > "$cg/cgroup.freeze"
+echo PROBE_FOREIGN_FREEZE
+echo after >>/record
+echo after >>/home/record
+$b sync
+umount /home
+mount -o remount,ro /
+trap - EXIT
+echo PROBE_RESUMED
+$b poweroff -f

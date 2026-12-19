@@ -9,8 +9,9 @@ build() {
     add_binary "$prefix$bin" "$bin"
     add_binary /usr/bin/dmsetup
     {
-        echo /usr/bin/dmsetup
-        LC_ALL=C ldd /usr/bin/dmsetup | awk '$1 ~ /^\// {print $1; next} $3 ~ /^\// {print $3}'
+        printf '%s\n' /usr/bin/dmsetup "$bin"
+        { LC_ALL=C ldd /usr/bin/dmsetup; LC_ALL=C ldd "$prefix$bin"; } |
+            awk '$1 ~ /^\// {print $1; next} $3 ~ /^\// {print $3}' | sort -u
     } | add_file - /etc/usb-root.runtime 600
     add_file "$prefix$config" "$config" 600
     add_file "$prefix$rules" "$rules" 644

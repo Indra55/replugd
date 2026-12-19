@@ -1,0 +1,28 @@
+#!/usr/bin/busybox sh
+# Runs only in the guest's private RAM directory. Fail one command, then
+# hold its successful retry open so the host can unplug the disk again.
+set -eu
+b=/usr/bin/busybox
+if [ ! -f /step ]; then exec /real/dmsetup "$@"; fi
+read -r step </step
+if [ "$step" = thaw ] && [ "$2" = message ]; then
+    /real/dmsetup "$@"
+    # Only the RAM worker's private bind mount becomes read-only.
+    /usr/bin/mount -ni -o remount,bind,ro /cg /cg 2>/error
+    : >/readonly
+    exit 0
+fi
+if [ "$step" = thaw ] && [ -e /readonly ] && [ "$3" = status ]; then
+    if ! $b grep -q 'waiting (thaw: Read-only file system' /state; then exec /real/dmsetup "$@"; fi
+    /usr/bin/mount -ni -o remount,bind,rw /cg /cg 2>/error
+    $b rm /readonly
+    : >/failed
+elif [ "$step" != "$2" ]; then
+    exec /real/dmsetup "$@"
+elif [ ! -e /failed ]; then
+    : >/failed
+    exit 1
+fi
+/real/dmsetup "$@"
+: >/paused
+while [ -e /step ]; do $b sleep 0.1; done
