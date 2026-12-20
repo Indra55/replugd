@@ -7,6 +7,7 @@ pub const DISK_BYTES: u64 = SECTORS * 512;
 pub const DELAY_MS: u64 = 1200;
 pub const BLOCK: usize = 4096;
 pub const POWER_SLOT: usize = 256;
+pub const POWER_BLOCKS: usize = 3;
 pub const POWER_SEED: u32 = 1427;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

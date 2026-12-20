@@ -216,11 +216,21 @@ pub fn power(device: &str) -> Result<()> {
         .write(true)
         .custom_flags(OFlags::DIRECT.bits() as i32)
         .open(storage::MAP)?;
-    put(&file, replugd::POWER_SEED, replugd::POWER_SLOT, 1)?;
-    file.sync_data()?;
-    println!("LAB durable");
-    put(&file, replugd::POWER_SEED, replugd::POWER_SLOT, 2)?;
-    verify(&file, replugd::POWER_SEED, replugd::POWER_SLOT, 2)?;
+    for generation in 0..3 {
+        let mut digest = crc32fast::Hasher::new();
+        for index in 0..replugd::POWER_BLOCKS {
+            let seq = generation * replugd::POWER_BLOCKS + index + 1;
+            let slot = replugd::POWER_SLOT + index;
+            put(&file, replugd::POWER_SEED, slot, seq)?;
+            let mut page = Page([0; BLOCK]);
+            file.read_exact_at(&mut page.0, (slot * BLOCK) as u64)?;
+            digest.update(&page.0[..BLOCK - 4]);
+        }
+        if generation < 2 {
+            file.sync_data()?;
+            println!("LAB synced {generation} {:08x}", digest.finalize());
+        }
+    }
     println!("LAB volatile");
     loop {
         thread::park();
@@ -228,12 +238,15 @@ pub fn power(device: &str) -> Result<()> {
 }
 
 pub fn inspect_power(device: &str) -> Result<()> {
-    verify(
-        &File::open(device)?,
-        replugd::POWER_SEED,
-        replugd::POWER_SLOT,
-        1,
-    )?;
+    let file = File::open(device)?;
+    for index in 0..replugd::POWER_BLOCKS {
+        verify(
+            &file,
+            replugd::POWER_SEED,
+            replugd::POWER_SLOT + index,
+            replugd::POWER_BLOCKS + index + 1,
+        )?;
+    }
     println!("LAB durable generation verified");
     Ok(())
 }

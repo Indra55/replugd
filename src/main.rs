@@ -286,10 +286,22 @@ fn root_trial(root: &Path, kernel: &Path) -> Result<()> {
 fn power_trial(root: &Path, kernel: &Path) -> Result<()> {
     File::create_new(root.join("trace.raw"))?;
     let mut guest = Guest::boot(root, kernel, "power")?;
-    guest.expect("LAB durable")?;
+    let mut acknowledged = Vec::new();
+    for generation in 0..2 {
+        let bytes = power::generation(generation);
+        let mut digest = crc32fast::Hasher::new();
+        for page in &bytes {
+            digest.update(&page[..BLOCK - 4]);
+        }
+        guest.expect(&format!(
+            "LAB synced {generation} {:08x}",
+            digest.finalize()
+        ))?;
+        acknowledged.push(bytes);
+    }
     guest.expect("LAB volatile")?;
     drop(guest);
-    power::reconstruct(root)?;
+    power::reconstruct(root, &acknowledged)?;
     Guest::boot(root, kernel, "inspect-power")?.expect("LAB durable generation verified")
 }
 
