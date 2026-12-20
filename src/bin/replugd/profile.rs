@@ -9,18 +9,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     #[serde(default)]
     pub exclusive_custody: bool,
+    // Sizes and partition starts remain in kernel 512-byte units on 4Kn.
+    #[serde(default = "legacy_sector")]
+    pub logical_block_size: u64,
     pub serial: String,
     pub gpt: String,
     pub sectors: u64,
     pub volumes: Vec<Volume>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Volume {
     pub name: String,
@@ -28,6 +31,10 @@ pub struct Volume {
     pub start: u64,
     pub sectors: u64,
     uuid: String,
+}
+
+fn legacy_sector() -> u64 {
+    512
 }
 
 fn value(path: impl AsRef<Path>) -> Result<String> {
@@ -97,6 +104,12 @@ impl Profile {
             valid_guid(&self.gpt) && self.sectors <= u64::MAX / 512,
             "invalid GPT identifier or capacity"
         );
+        ensure!(
+            matches!(self.logical_block_size, 512 | 4096),
+            "unsupported logical sector"
+        );
+        let scale = self.logical_block_size / 512;
+        ensure!(self.sectors.is_multiple_of(scale), "unaligned disk");
         let mut names = HashSet::new();
         let mut numbers = HashSet::new();
         let mut ids = HashSet::new();
@@ -113,7 +126,11 @@ impl Profile {
                 .checked_add(v.sectors)
                 .context("partition overflow")?;
             ensure!(
-                v.start >= 34 && v.sectors >= 2048 && end <= self.sectors.saturating_sub(33),
+                v.start.is_multiple_of(scale)
+                    && v.sectors.is_multiple_of(scale)
+                    && v.start >= 2 * scale + 32
+                    && v.sectors >= 2048
+                    && end <= self.sectors.saturating_sub(scale + 32),
                 "invalid partition range"
             );
             ensure!(
@@ -143,6 +160,12 @@ impl Profile {
             self.volumes.iter().any(|v| v.name == "root"),
             "no root volume"
         );
+        if scale == 8 {
+            ensure!(
+                names.len() == 2 && self.volumes.iter().any(|v| v.name == "home"),
+                "4Kn requires the tested root and home layout"
+            );
+        }
         Ok(())
     }
 
@@ -184,12 +207,12 @@ impl Profile {
         let disk = parent.context("no root partition")?;
         let dev = value(disk.join("dev"))?;
         ensure!(
-            property(&dev, "ID_PART_TABLE_TYPE")? == "gpt"
-                && value(disk.join("queue/logical_block_size"))? == "512",
-            "requires GPT and 512-byte logical sectors"
+            property(&dev, "ID_PART_TABLE_TYPE")? == "gpt",
+            "requires GPT"
         );
         let profile = Self {
             exclusive_custody: false,
+            logical_block_size: value(disk.join("queue/logical_block_size"))?.parse()?,
             serial: usb_serial(&disk)?,
             gpt: property(&dev, "ID_PART_TABLE_UUID")?,
             sectors: value(disk.join("size"))?.parse()?,
@@ -206,13 +229,13 @@ impl Profile {
             "wrong disk"
         );
         ensure!(
-            value(path.join("queue/logical_block_size"))? == "512"
+            value(path.join("queue/logical_block_size"))? == self.logical_block_size.to_string()
                 && value(path.join("queue/write_cache"))? == "write through",
             "unsupported sector size or volatile cache"
         );
         let file = File::open(format!("/dev/{disk}"))?;
         // LBA 1 contains the GPT header. Retain the first 16 KiB of entries.
-        let logical = 512;
+        let logical = self.logical_block_size as usize;
         let mut metadata = vec![0; 2 * logical + 16384];
         file.read_exact_at(&mut metadata, 0)?;
         let sector = &metadata[logical..logical + 512];
@@ -364,6 +387,23 @@ mod tests {
             p.serial = serial.into();
             assert!(p.validate().is_err());
         }
+    }
+
+    #[test]
+    fn four_k_geometry_uses_kernel_units() {
+        let mut p = fixture();
+        assert_eq!(p.logical_block_size, 512);
+        p.logical_block_size = 4096;
+        p.validate().unwrap();
+        for start in [40, 2049] {
+            p.volumes[0].start = start;
+            assert!(p.validate().is_err());
+        }
+        p.volumes[0].start = 2048;
+        p.volumes[0].sectors -= 1;
+        assert!(p.validate().is_err());
+        p.logical_block_size = 1024;
+        assert!(p.validate().is_err());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 (( EUID != 0 ))
-[[ $# == 0 || ( $# == 1 && ( $1 == --spare || $1 == --recovery ) ) ]] || exit 2
+[[ $# == 0 || ( $# == 1 && ( $1 == --4kn || $1 == --spare || $1 == --recovery ) ) ]] || exit 2
 export FIXTURE_MODE=${1:-}
 work=$(mktemp -d /tmp/usb-root.XXXXXXXX)
 cleanup() {
@@ -21,8 +21,13 @@ else
     ./arch/build
     mkdir -p "$USBROOT_PREFIX/etc/udev/rules.d"
     tar -xf dist/replugd-arch-x86_64.tar.gz -C "$USBROOT_PREFIX"
-    cp "$FIXTURE/profile.json" "$USBROOT_PREFIX/etc/usb-root.json"
-    "$USBROOT_PREFIX/usr/bin/replugd" rules < "$FIXTURE/profile.json" > "$USBROOT_PREFIX/etc/udev/rules.d/99-usb-root.rules"
+    profile=$USBROOT_PREFIX/etc/usb-root.json
+    if [[ $FIXTURE_MODE == --4kn ]]; then
+        jq '.logical_block_size=4096' "$FIXTURE/profile.json" > "$profile"
+    else
+        cp "$FIXTURE/profile.json" "$profile"
+    fi
+    "$USBROOT_PREFIX/usr/bin/replugd" rules < "$profile" > "$USBROOT_PREFIX/etc/udev/rules.d/99-usb-root.rules"
     export MKINITCPIO_INSTALL="$USBROOT_PREFIX/usr/lib/initcpio/install:$FIXTURE/install:/usr/lib/initcpio/install"
     printf 'HOOKS=(systemd usb-root fixture)\n' > "$work/config"
 fi
@@ -32,6 +37,7 @@ cd "$work"
 truncate -s 256M disk.raw
 truncate -s 256M decoy.raw
 stick=usb-storage,id=stick,drive=media,serial=LAB0001,write-cache=off
+if [[ $FIXTURE_MODE == --4kn ]]; then stick+=,logical_block_size=4096,physical_block_size=4096; fi
 boot() {
     timeout "${3:-90}" "${qemu[@]}" -m 768M -serial "file:$1.log" \
         -kernel "/usr/lib/modules/$(uname -r)/vmlinuz" -initrd test.img \
@@ -70,6 +76,14 @@ fi
 boot prepare 'rdinit=/prepare usbroot_fixture=1' </dev/null
 grep FIXTURE_PREPARED prepare.log
 args='usbroot=1 usbroot_fixture=1 systemd.gpt_auto=no noresume root=/dev/mapper/usbroot-root rootfstype=ext4 rw systemd.firstboot=no systemd.unit=probe.service'
+wrong=usb-storage,id=wrong,drive=decoy,serial=LAB0001,write-cache=off
+direct='root=/dev/sda1 rootfstype=ext4 rw usbroot_fixture=1 systemd.gpt_auto=no noresume systemd.firstboot=no systemd.unit=probe.service direct=1'
+if [[ $FIXTURE_MODE == --4kn ]]; then
+    wrong+=,logical_block_size=4096,physical_block_size=4096
+    boot enroll "$direct" </dev/null
+    grep PROBE_DIRECT enroll.log
+    sed -n '/^PROFILE_BEGIN/,/^PROFILE_END/p' enroll.log | sed '1d;$d' | jq -e --slurpfile expected "$profile" '. == $expected[0]'
+fi
 if [[ $FIXTURE_MODE == --recovery ]]; then
     {
         for step in reload suspend resume message thaw; do
@@ -93,7 +107,6 @@ if [[ $FIXTURE_MODE == --recovery ]]; then
     grep PROBE_FREEZE_FAILED session.log
     grep PROBE_FOREIGN_FREEZE session.log
 else
-    wrong=usb-storage,id=wrong,drive=decoy,serial=LAB0001,write-cache=off
     {
         wait_for session.log PROBE_CONNECTED
         echo "device_add $wrong"
@@ -120,3 +133,7 @@ cmp -n 268435456 decoy.raw /dev/zero
 if grep -Eq "EXT4-fs error|Aborting journal|Buffer I/O error on dev dm-" session.log; then exit 1; fi
 boot verify 'rdinit=/prepare usbroot_fixture=1 verify=1' </dev/null
 grep FIXTURE_VERIFIED verify.log
+if [[ $FIXTURE_MODE == --4kn ]]; then
+    boot rollback "$direct rollback=1" </dev/null
+    grep PROBE_DIRECT rollback.log
+fi

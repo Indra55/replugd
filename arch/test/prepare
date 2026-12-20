@@ -25,11 +25,12 @@ after" ]
     echo FIXTURE_VERIFIED
 else
     cmp -n 268435456 /dev/sda /dev/zero
-    sfdisk /dev/sda <<'TABLE'
+    scale=$(($($b cat /sys/block/sda/queue/logical_block_size) / 512))
+    sfdisk /dev/sda <<TABLE
 label: gpt
 label-id: 12345678-1111-2222-3333-444444444444
-start=2048, size=393216
-start=395264, size=126976
+start=$((2048/scale)), size=$((393216/scale))
+start=$((395264/scale)), size=$((126976/scale))
 TABLE
     mke2fs -q -t ext4 -U 11223344-1111-2222-3333-444444444444 /dev/sda1
     mke2fs -q -t ext4 -U 55667788-1111-2222-3333-444444444444 /dev/sda2

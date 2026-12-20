@@ -6,6 +6,26 @@ $b grep -q QEMU /sys/class/dmi/id/sys_vendor
 # shellcheck source=arch/test/check-decoy
 . /usr/bin/check-decoy
 mount -o remount,rw /
+if $b grep -qw direct=1 /proc/cmdline; then
+    [ ! -e /run/usb-root ]
+    mount /dev/sda2 /home
+    udevadm settle
+    replugd profile --exclusive-custody >/run/enrolled 2>/run/notice
+    echo PROFILE_BEGIN
+    $b cat /run/enrolled
+    echo PROFILE_END
+    if $b grep -qw rollback=1 /proc/cmdline; then
+        for f in /record /home/record; do
+            [ "$($b cat "$f")" = "before
+after" ]
+        done
+    fi
+    umount /home
+    mount -o remount,ro /
+    echo PROBE_DIRECT
+    $b poweroff -f
+    exit
+fi
 mount /dev/mapper/usbroot-home /home
 cg=/sys/fs/cgroup/user.slice
 $b mkdir -p "$cg"
