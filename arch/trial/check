@@ -2,9 +2,14 @@
 # Read-only inspection after booting the trial entry. Never inject a fault.
 set -euo pipefail
 stop() { echo "STOP. Leave the SSD connected. $*" >&2; exit 1; }
-for flag in usbroot=1 usbroot.trial=1 fstab=no noresume systemd.gpt_auto=no systemd.swap=no root=/dev/mapper/usbroot-root; do
-    [[ " $(</proc/cmdline) " == *" $flag "* ]] || stop "Missing boot flag $flag."
-done
+if (( EUID == 0 )); then
+    bin=/run/usb-root/usr/bin/replugd
+else
+    bin="$here/../../target/release/replugd"
+    if [[ ! -x $bin ]]; then bin=/usr/bin/replugd; fi
+fi
+"$bin" check-trial-args || stop "Missing or conflicting trial options."
+"$bin" status | grep -q '^healthy ' || stop "Protection is missing, stale or degraded."
 systemctl is-active --quiet usb-root.service || stop "Cannot confirm the recovery service is active."
 [[ -e /run/udev/rules.d/99-usb-root.rules ]] || stop "Device rules missing."
 [[ $(</sys/fs/cgroup/user.slice/cgroup.freeze) == 0 ]] || stop "Unexpected session freezer state."

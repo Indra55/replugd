@@ -37,6 +37,11 @@ for step in reload suspend resume message thaw; do
         $b sleep 0.1
     done
     [ -e failed ]
+    if [ "$step" = reload ]; then
+        until $b grep -q ' mapper-stalled$' /run/replugd/status; do $b sleep 0.1; done
+        $b grep -qx 'frozen 1' "$cg/cgroup.events"
+        echo PROBE_STALL_DETECTED
+    fi
     [ "$worker" = "$($b cat worker)" ]
     $b grep -qx 'frozen 1' "$cg/cgroup.events"
     echo "SECOND_DROP_$step"

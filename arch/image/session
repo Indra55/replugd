@@ -4,7 +4,7 @@ set -eu
 $b grep -qw usbroot_demo=1 /proc/cmdline
 trap 'say "STOP    Test incomplete. Leave the stick connected. No pass recorded."' EXIT
 systemctl is-active --quiet usb-root.service
-[ "$(replugd status)" = online ]
+until $b grep -qx online /run/usb-root/state; do $b sleep 0.1; done
 $b grep -q ' / .* - ext4 ' /proc/self/mountinfo
 mount -o remount,rw /
 mount /dev/mapper/usbroot-home /home
@@ -38,7 +38,7 @@ $b cat /run/expected >&4
 exec 3>&- 4>&-
 $b sync
 while [ "$tick" = "$($b wc -c < /run/tick)" ]; do $b sleep 0.1; done
-[ "$(replugd status)" = online ]
+until $b grep -qx online /run/usb-root/state; do $b sleep 0.1; done
 say "Session resumed. Checking both filesystems."
 expected=$($b sha256sum < /run/expected)
 for record in /root.test /home/home.test; do

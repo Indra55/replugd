@@ -2,9 +2,11 @@
 //! lives under /run, including dmsetup and its dynamic loader.
 mod approval;
 mod freeze;
+mod report;
 mod supervisor;
 use super::profile::{Disk, Profile};
 use anyhow::{Result, ensure};
+pub(crate) use report::status;
 use rustix::mount::mount_bind;
 use std::{
     env, fs, os::unix::fs::DirBuilderExt, path::Path, process::Command, thread, time::Duration,
@@ -24,6 +26,16 @@ fn prepare() -> Result<()> {
         let target = format!("{RUNTIME}{file}");
         fs::create_dir_all(Path::new(&target).parent().unwrap())?;
         fs::copy(file, target)?;
+    }
+    if report::prepare()
+        .and_then(|_| {
+            fs::create_dir(format!("{RUNTIME}/public"))?;
+            mount_bind("/run/replugd", format!("{RUNTIME}/public"))?;
+            Ok(())
+        })
+        .is_err()
+    {
+        eprintln!("USB root public status unavailable");
     }
     for (source, target) in [
         ("/dev", "dev"),
@@ -151,6 +163,7 @@ enum Health {
 
 fn health(disk: &Disk, link_id: &str) -> Health {
     // Recheck diskseq after the subprocess, in case USB changed under it.
+    report::progress("mapper");
     let path = active(link_id);
     match disk.present() {
         Ok(false) => Health::Removed,
@@ -208,9 +221,13 @@ fn verified_disk(session: &Session, first: &mut Option<u64>) -> Result<Option<Di
         return Ok(None);
     };
     let changed = *first != Some(disk.sequence);
+    if changed {
+        report::mark("returned");
+    }
     let metadata = session.profile.candidate_for(&disk)?;
     ensure!(metadata == session.metadata, "partition metadata changed");
     if changed {
+        report::mark("verified");
         *first = Some(disk.sequence);
     }
     Ok(Some(disk))
@@ -241,6 +258,7 @@ fn approved_disk(
 fn recover(session: &mut Session, reason: &str, mut reload: bool) {
     let mut approval = approval::Approval::default();
     let mut first = None;
+    report::mark("detected");
     state(reason);
     let mut last = reason.to_owned();
     let mut freeze_status = String::new();
@@ -250,16 +268,23 @@ fn recover(session: &mut Session, reason: &str, mut reload: bool) {
             .map(str::to_owned)
             .unwrap_or_else(|e| format!("failed ({e})"));
         if observation != freeze_status {
+            if observation == "confirmed" {
+                report::mark("frozen");
+            }
             publish("/freeze-state", &observation);
             freeze_status = observation;
         }
+        report::progress("verify");
         let status = match approved_disk(session, &mut approval, &mut first) {
             Ok(None) => reason.to_owned(),
             Err(error) => format!("{reason} ({error})"),
             Ok(Some(candidate)) => {
+                report::mark("approved");
+                report::progress("mapper");
                 reload |= candidate != session.disk;
                 match reconnect(session, &candidate, reload) {
                     Ok(()) => {
+                        report::mark("reinstated");
                         session.disk = candidate;
                         return;
                     }
@@ -311,6 +336,7 @@ fn watch(mut session: Session, restarting: bool) -> Result<()> {
                         }
                         Ok(status) => publish("/freeze-state", status),
                     }
+                    report::mark("online");
                     state("online");
                     online = true;
                 }

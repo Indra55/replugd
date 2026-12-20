@@ -78,6 +78,7 @@ pub(super) fn supervise(
     };
     fs::write("/session.json", serde_json::to_vec(&session)?)?;
     process::set_child_subreaper(Some(process::getpid()))?;
+    super::report::start(session);
     let mut worker = Command::new("/usr/bin/replugd");
     worker.env_clear().arg("monitor");
     loop {

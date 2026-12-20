@@ -89,6 +89,7 @@ if [[ $FIXTURE_MODE == --recovery ]]; then
         wait_for session.log PROBE_FREEZE_FAILED PROBE_ERROR
         echo "device_add $stick"
     } | boot session "$args" 240
+    grep PROBE_STALL_DETECTED session.log
     grep PROBE_FREEZE_FAILED session.log
     grep PROBE_FOREIGN_FREEZE session.log
 else
