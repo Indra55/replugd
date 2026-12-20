@@ -2,6 +2,7 @@
 # Only the disposable image has this initrd pre-start command. Bind its fixed
 # GPT and filesystem IDs to the enclosure serial and real capacity in RAM.
 set -eu
+# shellcheck source=arch/image/messages
 . /messages
 [ -e /etc/initrd-release ]
 $b grep -qw usbroot_demo=1 /proc/cmdline
@@ -36,6 +37,7 @@ parent=$($b readlink -f "$found")
 while [ "$parent" != /sys ] && [ ! -r "$parent/idVendor" ]; do parent=${parent%/*}; done
 [ -r "$parent/idProduct" ] && [ -r "$parent/serial" ] || refuse "A USB serial is required."
 serial=$($b cat "$parent/serial")
+printf '%s\n' "$serial" >/run/demo-serial
 case "$serial" in ''|*[!a-zA-Z0-9_.-]*) refuse "Unsupported USB serial.";; esac
 [ "${#serial}" -le 128 ] || refuse "Unsupported USB serial."
 [ "$($b cat "$found/queue/logical_block_size")" = 512 ] || refuse "512-byte sectors required."

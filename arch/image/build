@@ -32,7 +32,7 @@ PROFILE
 echo 'SUBSYSTEM=="block", KERNEL=="sd*", ENV{SYSTEMD_READY}="0", ENV{UDISKS_IGNORE}="1"' > stage/etc/udev/rules.d/99-usb-root.rules
 sed -i '/^ExecStart=/i ExecStartPre=/enroll' stage/usr/lib/systemd/system/usb-root.service
 echo 'HOOKS=(systemd usb-root usb-demo)' > config
-echo 'console=tty0 quiet loglevel=3 systemd.show_status=false systemd.gpt_auto=no noresume usbroot_demo=1 usbroot=1 root=/dev/mapper/usbroot-root rootfstype=ext4 rw systemd.unit=usb-demo.service' > args
+echo 'console=tty0 consoleblank=0 quiet loglevel=3 systemd.show_status=false systemd.gpt_auto=no noresume usbroot_demo=1 usbroot=1 root=/dev/mapper/usbroot-root rootfstype=ext4 rw systemd.unit=usb-demo.service' > args
 mkinitcpio --nopost --no-ukify -c "$work/config" -d "$work/tree" --cmdline "$work/args" -U "$work/BOOTX64.EFI"
 # Build a minimal systemd root from the same Arch files as the initrd.
 rm -f tree/etc/initrd-release tree/init tree/enroll tree/etc/usb-root.json

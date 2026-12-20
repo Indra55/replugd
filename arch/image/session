@@ -1,14 +1,46 @@
 #!/usr/bin/busybox sh
 set -eu
+# shellcheck source=arch/image/messages
 . /messages
 $b grep -qw usbroot_demo=1 /proc/cmdline
-trap 'say "STOP    Test incomplete. Leave the stick connected. No pass recorded."' EXIT
+read -r serial </run/demo-serial
+r=/run/usb-root
+cg=/sys/fs/cgroup/user.slice
+ram=/run/demo
+round=0
+trap 'say "STOP    Cycle $round/20 incomplete. Leave the stick connected. No pass."' EXIT
+
+# Run the prompt loop and its tools from tmpfs. A cold page on the missing
+# root must never keep the person at the console from seeing PLUG IN.
+if [ "$0" = /session ]; then
+    $b mkdir "$ram"
+    $b cp -L /session /usr/bin/busybox /lib64/ld-linux-x86-64.so.2 \
+        /usr/lib/libc.so.6 /usr/lib/libcrypt.so.2 "$ram/"
+    exec "$ram/ld-linux-x86-64.so.2" --library-path "$ram" "$ram/busybox" sh "$ram/session"
+fi
+tool() {
+    "$ram/ld-linux-x86-64.so.2" --library-path "$ram" "$ram/busybox" "$@"
+}
+wait_line() {
+    until tool grep -qx "$1" "$2"; do tool sleep 0.1; done
+}
+present() {
+    for path in /sys/bus/usb/devices/*/serial; do
+        if [ -r "$path" ] && read -r id <"$path" && [ "$id" = "$serial" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+healthy() {
+    wait_line online "$r/state"
+    wait_line 'frozen 0' "$cg/cgroup.events"
+    until replugd status | tool grep -q '^healthy '; do tool sleep 0.2; done
+}
+
 systemctl is-active --quiet usb-root.service
-until $b grep -qx online /run/usb-root/state; do $b sleep 0.1; done
-$b grep -q ' / .* - ext4 ' /proc/self/mountinfo
 mount -o remount,rw /
 mount /dev/mapper/usbroot-home /home
-cg=/sys/fs/cgroup/user.slice
 $b mkdir -p "$cg"
 $b sh -ec '
     echo $$ > /sys/fs/cgroup/user.slice/cgroup.procs
@@ -17,38 +49,84 @@ $b sh -ec '
         /usr/bin/busybox sleep 0.1
     done
 ' &
-while [ ! -s /run/tick ]; do $b sleep 0.1; done
+while [ ! -s /run/tick ]; do tool sleep 0.1; done
+healthy
+present
+say "USB ROOT TEST    20 cycles. Follow the prompts. No keyboard needed."
 
-# Keep both descriptors across removal. A fresh random block makes stale data
-# from a previous boot fail the direct readback.
-dd if=/dev/urandom of=/run/expected bs=4096 count=1 status=none
-exec 3>/root.test 4>/home/home.test
-$b sync
-say ""
-say "USB ROOT TEST    Arch Linux"
-say "1/2    Unplug ONLY the test USB stick now. Wait for the next prompt."
-until $b grep -qx "frozen 1" "$cg/cgroup.events"; do $b sleep 0.1; done
-tick=$($b wc -c < /run/tick)
-$b sleep 1
-[ "$tick" = "$($b wc -c < /run/tick)" ]
-say "Session paused. Heartbeat stopped."
-say "2/2    Plug the same test stick back into the same port now."
-$b cat /run/expected >&3
-$b cat /run/expected >&4
-exec 3>&- 4>&-
-$b sync
-while [ "$tick" = "$($b wc -c < /run/tick)" ]; do $b sleep 0.1; done
-until $b grep -qx online /run/usb-root/state; do $b sleep 0.1; done
-say "Session resumed. Checking both filesystems."
-expected=$($b sha256sum < /run/expected)
-for record in /root.test /home/home.test; do
-    dd if="$record" of=/run/result iflag=direct bs=4096 count=1 status=none
-    [ "$($b sha256sum < /run/result)" = "$expected" ]
+round=1
+while [ "$round" -le 20 ]; do
+    case "$round" in
+        [1-5]) delay=2 ;;
+        [6-9]|10) delay=10 ;;
+        1[1-5]) delay=30 ;;
+        *) delay=60 ;;
+    esac
+    tag="[$round/20]"
+    # Retain a separate pair of records for each cycle. A short hold retries
+    # the same slot with fresh bytes after the session has recovered.
+    dd if=/dev/urandom of=/run/expected bs=4096 count=1 iflag=fullblock status=none
+    [ "$(tool wc -c </run/expected)" = 4096 ]
+    expected=$(tool sha256sum </run/expected)
+    exec 3>"/root.test.$round" 4>"/home/home.test.$round"
+    tool sync
+    healthy
+    present
+    say ""
+    say "$tag UNPLUG the test stick now. Wait for PLUG IN."
+    while present; do tool sleep 0.1; done
+    say "$tag WAIT    Keep the stick out. Checking session pause."
+    wait_line 'frozen 1' "$cg/cgroup.events"
+    wait_line confirmed "$r/freeze-state"
+    tick=$(tool wc -c </run/tick)
+
+    # Queue writes on both open files. Never block the countdown on storage.
+    (
+        tool cat /run/expected >&3
+        tool cat /run/expected >&4
+        tool sync
+    ) &
+    writer=$!
+    exec 3>&- 4>&-
+    left=$delay
+    while [ "$left" -gt 0 ]; do
+        if present; then break; fi
+        printf '\r\033[2K%s WAIT    Keep unplugged for %2d more seconds.' "$tag" "$left" >/dev/tty1
+        tool sleep 1
+        left=$((left-1))
+    done
+    printf '\r\033[2K' >/dev/tty1
+    if [ "$left" -eq 0 ] && ! present; then
+        [ "$tick" = "$(tool wc -c </run/tick)" ]
+        tool grep -qx 'frozen 1' "$cg/cgroup.events"
+        say "$tag PLUG IN the same stick now, in the same port."
+        until present; do tool sleep 0.1; done
+    else
+        left=1
+        say "$tag Early return. Keep connected. This cycle will repeat."
+    fi
+    say "$tag CHECKING    Leave connected."
+    wait "$writer"
+    wait_line thawed "$r/freeze-state"
+    healthy
+    while [ "$tick" = "$(tool wc -c </run/tick)" ]; do tool sleep 0.1; done
+    for record in "/root.test.$round" "/home/home.test.$round"; do
+        dd if="$record" of=/run/result iflag=direct bs=4096 count=1 status=none
+        [ "$(tool sha256sum </run/result)" = "$expected" ]
+    done
+    if [ "$left" -eq 0 ]; then
+        say "$tag OK    Session resumed. Both files verified."
+        if [ -c /dev/ttyS0 ]; then
+            printf 'RECORD %s %s %s\n' "$round" "$delay" "${expected%% *}" >/dev/ttyS0 2>/dev/null || :
+        fi
+        round=$((round+1))
+    fi
 done
+round=20
 umount /home
 mount -o remount,ro /
 trap - EXIT
-say "PASS    Session resumed and both files matched."
+say "PASS    20/20 recoveries. All 40 files verified."
 say "Powering off in 15 seconds. Leave the stick connected until power is off."
-$b sleep 15
+tool sleep 15
 $b poweroff -f

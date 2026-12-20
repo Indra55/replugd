@@ -24,13 +24,36 @@ log=serial.log
         wait_for "$log" 'STOP    Write-back cache reported' STOP
         exit 0
     fi
-    wait_for "$log" '1/2    Unplug' STOP
-    echo 'device_del stick'
-    wait_for "$log" '2/2    Plug' STOP
-    sleep 5
-    echo "device_add $stick"
-    wait_for "$log" 'PASS    Session resumed' STOP
-} | timeout 150 "${qemu[@]}" -m 1024M -serial "file:$log" -bios "$bios" -device VGA \
+    if [[ -z $mode ]]; then
+        # An accidental early return must request another unplug for cycle 1.
+        wait_for "$log" '[1/20] UNPLUG' STOP 1200
+        echo 'device_del stick'
+        wait_for "$log" '[1/20] WAIT' STOP
+        sleep 0.5
+        echo "device_add $stick"
+        wait_for "$log" '[1/20] Early return' STOP
+        for ((i=0; i<600; i++)); do
+            if [[ $(grep -Fc '[1/20] UNPLUG' "$log") == 2 ]]; then break; fi
+            sleep 0.1
+        done
+        if (( i == 600 )) || grep -qF '[1/20] OK' "$log"; then
+            echo 'Early return did not retry cycle 1' >&2
+            echo quit
+            exit 1
+        fi
+        echo 'Early return retried without advancing' >&2
+    fi
+    for round in {1..20}; do
+        tag="[$round/20]"
+        wait_for "$log" "$tag UNPLUG" STOP 1200
+        echo 'device_del stick'
+        wait_for "$log" "$tag PLUG IN" STOP 1500
+        echo "device_add $stick"
+        wait_for "$log" "$tag OK" STOP
+        echo "$tag verified" >&2
+    done
+    wait_for "$log" 'PASS    20/20' STOP
+} | timeout 1300 "${qemu[@]}" -m 1024M -serial "file:$log" -bios "$bios" -device VGA \
     -device "$stick" >monitor.log
 tail -12 serial.log
 dd if=disk.raw of=esp.fs bs=1M skip=1 count=96 status=none
@@ -59,8 +82,19 @@ dd if=disk.raw of=root.fs bs=1M skip=97 count=192 status=none
 dd if=disk.raw of=home.fs bs=1M skip=289 count=94 status=none
 e2fsck -fn root.fs
 e2fsck -fn home.fs
-debugfs -R 'dump /root.test root.data' root.fs
-debugfs -R 'dump /home.test home.data' home.fs
-[[ $(stat -c %s root.data) == 4096 ]]
-cmp root.data home.data
-echo 'Verified matching records after offline filesystem checks.'
+tr -d '\r' < "$log" | grep '^RECORD ' >records
+[[ $(wc -l <records) == 20 ]]
+round=0
+while read -r _ number delay hash; do
+    ((++round))
+    expected=(2 10 30 60)
+    [[ $number == "$round" && $delay == "${expected[(round-1)/5]}" && $hash =~ ^[0-9a-f]{64}$ ]]
+    for name in root home; do
+        file=$name.test.$round
+        debugfs -R "dump /$file $file" "$name.fs" 2>>debugfs.log
+        [[ $(stat -c %s "$file") == 4096 ]]
+        echo "$hash  $file" | sha256sum --quiet -c -
+    done
+done <records
+[[ $(cut -d' ' -f4 records | sort -u | wc -l) == 20 ]]
+echo 'Verified 20 distinct records on both filesystems after offline checks.'
