@@ -5,7 +5,13 @@ build() {
     map add_binary sfdisk mke2fs e2fsck
     add_file "$FIXTURE/prepare" /prepare 755
     add_file "$FIXTURE/check-decoy" /usr/bin/check-decoy 644
-    if [[ ${FIXTURE_MODE:-} == --recovery ]]; then
+    if [[ ${FIXTURE_MODE:-} == --outage || ${FIXTURE_MODE:-} == --stress || ${FIXTURE_MODE:-} == --custody ]]; then
+        add_binary sqlite3
+        if [[ ${FIXTURE_MODE:-} == --custody ]]; then
+            map add_binary swapon swapoff mkswap setpriv
+        fi
+        add_file "$FIXTURE/stress" /probe 755
+    elif [[ ${FIXTURE_MODE:-} == --recovery ]]; then
         add_file "$FIXTURE/recovery" /probe 755
         add_file "$FIXTURE/fault-dmsetup" /usr/bin/fault-dmsetup 755
     else

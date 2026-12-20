@@ -1,0 +1,191 @@
+#!/usr/bin/busybox sh
+# Faults come from the QEMU monitor. This observer and its writers run outside user.slice.
+set -eu
+b=/usr/bin/busybox
+r=/run/usb-root
+cg=/sys/fs/cgroup/user.slice
+$b grep -qw usbroot_fixture=1 /proc/cmdline
+$b grep -q QEMU /sys/class/dmi/id/sys_vendor
+trap 'echo PROBE_ERROR; $b cat "$r/state" "$r/freeze-state"' EXIT
+# shellcheck source=arch/test/check-decoy
+. /usr/bin/check-decoy
+mount -o remount,rw /
+mount /dev/mapper/usbroot-home /home
+systemctl is-active --quiet usb-root.service
+$b mkdir -p "$cg"
+wait_line() {
+    attempts=0
+    until $b grep -qx "$1" "$2"; do
+        attempts=$((attempts+1))
+        if [ "$attempts" = 100 ]; then
+            echo "PROBE_ERROR awaiting $1"
+            $b cat /run/replugd/status "$r/protection"
+            exit 1
+        fi
+        $b sleep 0.05
+    done
+}
+wait_line online "$r/state"
+public=/run/replugd/status
+wait_line '.* healthy' "$public"
+umount /home
+wait_line '.* unprotected' "$public"
+mount /dev/mapper/usbroot-home /home
+wait_line '.* healthy' "$public"
+echo PROBE_MOUNT_GUARD
+outage=0
+if $b grep -qw outage=1 /proc/cmdline; then
+    outage=1
+    $b mkdir /pressure
+    mount -t tmpfs -o size=480m tmpfs /pressure
+    $b dd if=/dev/zero of=/pressure/load bs=1M count=400 status=none
+fi
+stamp() {
+    read -r t _ </proc/uptime
+    echo "${t%.*}${t#*.}"
+}
+manual=0
+if $b grep -qw manual=1 /proc/cmdline; then
+    manual=1
+    setpriv --reuid=65534 --regid=65534 --clear-groups /usr/bin/replugd status | $b grep '^healthy '
+    mount -t tmpfs tmpfs /home
+    wait_line '.* unprotected' "$public"
+    umount /home
+    wait_line '.* healthy' "$public"
+    $b dd if=/dev/zero of=/swapfile bs=1M count=8 status=none
+    $b chmod 600 /swapfile
+    mkswap /swapfile
+    swapon /swapfile
+    wait_line '.* unprotected' "$public"
+    swapoff /swapfile
+    wait_line '.* healthy' "$public"
+    echo PROBE_SWAP_GUARD
+fi
+echo before >/record
+echo before >/home/record
+$b mkfifo /run/commit
+sqlite3 -batch -bail /home/test.db 'CREATE TABLE saved(id INTEGER PRIMARY KEY);'
+for round in 1 2 3; do
+    # Hold an open transaction until the USB disk has been removed.
+    sqlite3 -batch -bail /home/test.db <<SQL &
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+BEGIN IMMEDIATE;
+INSERT INTO saved VALUES($round);
+.once /run/armed
+SELECT $round;
+.read /run/commit
+SQL
+    db=$!
+    wait_line "$round" /run/armed
+    $b sync
+    start=$(stamp)
+    echo "PROBE_DROP_$round"
+    wait_line 'frozen 1' "$cg/cgroup.events"
+    wait_line confirmed "$r/freeze-state"
+    printf 'root-%s\n' "$round" >/run/a
+    printf 'home-%s\n' "$round" >/run/b
+    $b dd if=/run/a of=/writer oflag=append conv=notrunc,fsync status=none &
+    a=$!
+    $b dd if=/run/b of=/home/writer oflag=append conv=notrunc,fsync status=none &
+    c=$!
+    echo 'COMMIT;' >/run/commit
+    for pid in "$a" "$c" "$db"; do
+        until $b grep -q '^State:.*D' "/proc/$pid/status"; do
+            [ -d "/proc/$pid" ] || exit 1
+            $b sleep 0.02
+        done
+    done
+    # Use a direct read submitted during the outage as an independent I/O witness.
+    (
+        $b dd if=/dev/mapper/usbroot-disk of=/dev/null bs=4096 count=1 iflag=direct status=none
+        stamp > /run/io.cs
+    ) &
+    witness=$!
+    if [ "$round" = 1 ] && [ "$outage" = 1 ]; then
+        dm=$($b readlink -f /dev/mapper/usbroot-disk)
+        last=0
+        for i in 1 2 3 4 5 6; do
+            $b sleep 10
+            read -r progress phase < "$r/progress"
+            [ "$progress" -gt "$last" ] && [ "$phase" = verify ] || exit 1
+            last=$progress
+            $b grep -q ' waiting$' "$public"
+            for pid in "$a" "$c" "$db"; do $b grep -q '^State:.*D' "/proc/$pid/status"; done
+            # shellcheck disable=SC2016
+            available=$($b awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+            # shellcheck disable=SC2016
+            pending=$($b awk '{print $9}' "/sys/block/${dm##*/}/stat")
+            echo "PROBE_OUTAGE sample=$i inflight=$pending available_kib=$available progress_cs=$progress"
+            [ "$pending" -gt 0 ]
+        done
+    fi
+    echo "PROBE_BLOCKED_$round"
+    if [ "$round" = 1 ]; then
+        if [ "$manual" = 1 ]; then
+            until $b grep -q 'manual approval required' "$r/state"; do $b sleep 0.05; done
+            read -r stale < "$r/pending"
+        else
+            until $b grep -q 'partition metadata changed' "$r/state"; do $b sleep 0.05; done
+            [ ! -e "$r/pending" ]
+        fi
+        if [ "$manual" = 1 ]; then
+            wait_line '.* approval' "$public"
+        else
+            wait_line '.* rejected' "$public"
+            if [ "$outage" = 0 ]; then
+                until $b grep -q 'drive mismatch' /dev/vcs1; do $b sleep 0.1; done
+                echo PROBE_INDICATOR
+            fi
+        fi
+        echo PROBE_CANDIDATE_HELD
+        $b sleep 0.4
+        for pid in "$a" "$c" "$db"; do $b grep -q '^State:.*D' "/proc/$pid/status"; done
+        # The removed disk can survive as a mapper reference, but only the
+        # attached decoy is present in sysfs.
+        set -- /sys/block/sd*/stat
+        [ "$#" = 1 ]
+        check_decoy "$1"
+        echo PROBE_REJECTED
+    elif [ "$round" = 2 ]; then
+        # Remove as soon as USB appears, before SCSI exposes the disk.
+        until $b grep -qsx LAB0001 /sys/bus/usb/devices/*/serial; do $b sleep 0.02; done
+        echo PROBE_FLAP
+        while $b grep -qsx LAB0001 /sys/bus/usb/devices/*/serial; do $b sleep 0.02; done
+        $b grep -q '^State:.*D' "/proc/$db/status"
+        echo PROBE_FLAPPED
+    fi
+    if [ "$manual" = 1 ]; then
+        until [ -s "$r/pending" ] && read -r ticket < "$r/pending" && [ "$ticket" != "$stale" ]; do
+            $b sleep 0.05
+        done
+        echo "$stale" > "$r/approve"
+        $b sleep 0.5
+        $b grep -q 'manual approval required' "$r/state"
+        $b grep -q '^State:.*D' "/proc/$db/status"
+        echo "$ticket" > "$r/approve"
+    fi
+    wait "$a"
+    wait "$c"
+    wait "$db"
+    wait "$witness"
+    $b sync
+    wait_line 'frozen 0' "$cg/cgroup.events"
+    wait_line thawed "$r/freeze-state"
+    wait_line online "$r/state"
+    wait_line '.* healthy' "$public"
+    if [ "$round" = 1 ] && [ "$manual" = 0 ] && [ "$outage" = 0 ]; then
+        while $b grep -q 'drive mismatch' /dev/vcs1; do $b sleep 0.1; done
+        echo PROBE_CLEARED
+    fi
+    echo "PROBE_TIMING $start $($b cat "$r/detected.cs") $($b cat "$r/frozen.cs") $($b cat "$r/returned.cs") $($b cat "$r/verified.cs") $($b cat "$r/approved.cs") $($b cat "$r/reinstated.cs") $($b cat /run/io.cs)"
+    echo "PROBE_ACK_$round"
+done
+echo after >>/record
+echo after >>/home/record
+$b sync
+umount /home
+mount -o remount,ro /
+trap - EXIT
+echo PROBE_RESUMED
+$b poweroff -f

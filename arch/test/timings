@@ -1,0 +1,28 @@
+#!/usr/bin/bash
+set -euo pipefail
+# All clocks come from guest /proc/uptime in centiseconds.
+tr -d '\r' < "$1" | awk '
+/^PROBE_TIMING / {
+    if (NF != 9) exit 1
+    for (i=2;i<=9;i++) {
+        if ($i !~ /^[0-9]+$/) exit 1
+        if (i>2 && i<9 && $i < $(i-1)) exit 1
+    }
+    if ($9 < $7) exit 1
+    n++
+    for (i=3;i<=8;i++) sample[i,n]=($i-$(i-1))*10
+    sample[9,n]=($9-$5)*10
+}
+END {
+    if(n!=3) exit 1
+    split("detect freeze wait verify approve reinstate return-to-io", labels)
+    print "Guest milliseconds (min/median/max), n=" n
+    for (i=3;i<=9;i++) {
+        for(j=1;j<=n;j++) {
+            x=sample[i,j]
+            for(k=j;k>1 && a[k-1]>x;k--) a[k]=a[k-1]
+            a[k]=x
+        }
+        print labels[i-2], a[1] "/" (a[int((n+1)/2)]+a[int((n+2)/2)])/2 "/" a[n]
+    }
+}'

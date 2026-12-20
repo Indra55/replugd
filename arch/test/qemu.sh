@@ -13,7 +13,7 @@ qemu+=(
 # stdout goes to the QEMU monitor. Keep private guest logs out of diagnostics.
 wait_for() {
     local log=$1 marker=$2 i
-    for ((i=0; i<600; i++)); do
+    for ((i=0; i<${4:-600}; i++)); do
         if grep -qsF "$marker" "$log"; then return; fi
         if [[ -n ${3:-} ]] && grep -qsE "$3" "$log"; then break; fi
         sleep 0.1

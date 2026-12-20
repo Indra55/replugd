@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 (( EUID != 0 ))
-[[ $# == 0 || ( $# == 1 && ( $1 == --4kn || $1 == --spare || $1 == --recovery ) ) ]] || exit 2
+[[ $# == 0 || ( $# == 1 && ( $1 == --4kn || $1 == --spare || $1 == --recovery || $1 == --outage || $1 == --stress || $1 == --custody ) ) ]] || exit 2
 export FIXTURE_MODE=${1:-}
 work=$(mktemp -d /tmp/usb-root.XXXXXXXX)
 cleanup() {
@@ -24,6 +24,8 @@ else
     profile=$USBROOT_PREFIX/etc/usb-root.json
     if [[ $FIXTURE_MODE == --4kn ]]; then
         jq '.logical_block_size=4096' "$FIXTURE/profile.json" > "$profile"
+    elif [[ $FIXTURE_MODE == --custody ]]; then
+        jq 'del(.exclusive_custody)' "$FIXTURE/profile.json" > "$profile"
     else
         cp "$FIXTURE/profile.json" "$profile"
     fi
@@ -84,7 +86,65 @@ if [[ $FIXTURE_MODE == --4kn ]]; then
     grep PROBE_DIRECT enroll.log
     sed -n '/^PROFILE_BEGIN/,/^PROFILE_END/p' enroll.log | sed '1d;$d' | jq -e --slurpfile expected "$profile" '. == $expected[0]'
 fi
-if [[ $FIXTURE_MODE == --recovery ]]; then
+if [[ $FIXTURE_MODE == --outage || $FIXTURE_MODE == --stress || $FIXTURE_MODE == --custody ]]; then
+    # This clone predates every session write and shares all enrolled IDs.
+    cp --sparse=always disk.raw decoy.raw
+    if [[ $FIXTURE_MODE != --custody ]]; then
+        if [[ $FIXTURE_MODE == --outage ]]; then args+=' outage=1'; fi
+        sfdisk --part-label decoy.raw 1 changed >/dev/null
+    else
+        args+=' manual=1'
+    fi
+    sha256sum decoy.raw > baseline
+    {
+        for round in 1 2 3; do
+            wait_for session.log "PROBE_DROP_$round" PROBE_ERROR 1000
+            echo 'device_del stick'
+            wait_for session.log "PROBE_BLOCKED_$round" PROBE_ERROR 1300
+            if (( round == 1 )); then
+                echo "device_add $wrong"
+                wait_for session.log PROBE_REJECTED PROBE_ERROR
+                echo 'device_del wrong'
+            elif (( round == 2 )); then
+                # A short-lived return before enumeration, then the real return.
+                echo "device_add $stick"
+                wait_for session.log PROBE_FLAP PROBE_ERROR
+                echo 'device_del stick'
+                wait_for session.log PROBE_FLAPPED PROBE_ERROR
+            fi
+            echo "device_add $stick"
+            wait_for session.log "PROBE_ACK_$round" PROBE_ERROR
+        done
+    } | boot session "$args" 300
+    grep PROBE_MOUNT_GUARD session.log
+    case $FIXTURE_MODE in
+        --outage)
+            grep PROBE_OUTAGE session.log
+            [[ $(grep -c '^PROBE_OUTAGE ' session.log) == 6 ]]
+            ;;
+        --stress)
+            grep PROBE_INDICATOR session.log
+            grep PROBE_CLEARED session.log
+            ;;
+        --custody) grep PROBE_SWAP_GUARD session.log ;;
+    esac
+    "$FIXTURE/timings" session.log
+    grep PROBE_ZERO_WRITES session.log
+    sha256sum -c baseline
+    tr -d '\r' < session.log | sed -n 's/^PROBE_ACK_//p' > ack
+    printf '1\n2\n3\n' | cmp - ack
+    # Use only raw file copies for independent offline readback.
+    for name in root home; do
+        read -r start count <<<"$(jq -r --arg name "$name" '.volumes[] | select(.name==$name) | "\(.start) \(.sectors)"' "$profile")"
+        dd if=disk.raw of="$name.fs" bs=512 skip="$start" count="$count" status=none
+        debugfs -R "dump /writer $name.records" "$name.fs"
+        sed "s/^/$name-/" ack | cmp - "$name.records"
+    done
+    debugfs -R 'dump /test.db test.db' home.fs
+    sqlite3 -readonly -batch -bail test.db 'PRAGMA integrity_check; SELECT id FROM saved ORDER BY id;' > rows
+    { echo ok; cat ack; } | cmp - rows
+    echo 'Verified three acknowledged rounds on both volumes and in SQLite'
+elif [[ $FIXTURE_MODE == --recovery ]]; then
     {
         for step in reload suspend resume message thaw; do
             wait_for session.log "DROP_$step" PROBE_ERROR
@@ -129,7 +189,7 @@ else
     grep PROBE_REJECTED session.log
 fi
 grep PROBE_RESUMED session.log
-cmp -n 268435456 decoy.raw /dev/zero
+if [[ ! -e baseline ]]; then cmp -n 268435456 decoy.raw /dev/zero; fi
 if grep -Eq "EXT4-fs error|Aborting journal|Buffer I/O error on dev dm-" session.log; then exit 1; fi
 boot verify 'rdinit=/prepare usbroot_fixture=1 verify=1' </dev/null
 grep FIXTURE_VERIFIED verify.log
