@@ -4,15 +4,20 @@ trial_kernel=/boot/vmlinuz-linux
 trial_args='root=/dev/mapper/usbroot-root rootfstype=ext4 rootflags=errors=remount-ro rw usbroot=1 usbroot.trial=1 systemd.gpt_auto=no noresume systemd.swap=no fstab=no systemd.mount-extra=/dev/mapper/usbroot-home:/home:ext4:defaults systemd.mount-extra=/dev/mapper/usbroot-boot:/boot:ext4:defaults systemd.mount-extra=/dev/mapper/usbroot-efi:/boot/efi:vfat:defaults,nofail'
 
 trial_menu() {
-    local boot_id
+    local boot_id title='USB Recovery - experimental' id=usbroot-trial image=initramfs-linux-usbroot.img
+    if [[ ${1:-} == --alongside ]]; then
+        title='replugd SSD trial'
+        id=replugd-ssd-trial
+        image=initramfs-linux-replugd.img
+    fi
     boot_id=$(jq -er '.volumes[] | select(.name=="boot") | .uuid' stage/etc/usb-root.json) || return 1
     cat <<GRUB
-menuentry 'Arch Linux (USB Recovery - experimental)' --class arch --class gnu-linux --class os --id usbroot-trial {
+menuentry 'Arch Linux ($title)' --class arch --class gnu-linux --class os --id $id {
     insmod part_gpt
     insmod ext2
     search --no-floppy --fs-uuid --set=root $boot_id
     linux /vmlinuz-linux $trial_args
-    initrd /initramfs-linux-usbroot.img
+    initrd /$image
 }
 GRUB
 }
@@ -25,7 +30,7 @@ verify_trial_inputs() {
     # Recreate the complete list so an older or incomplete manifest cannot pass.
     trial_manifest | cmp - sums || { echo 'Trial inputs changed. Rebuild and rehearse.' >&2; return 1; }
     printf '%s\n' "$trial_args" | cmp - args || return 1
-    trial_menu | cmp - custom.cfg || return 1
+    trial_menu | cmp -s - custom.cfg || trial_menu --alongside | cmp -s - custom.cfg || return 1
 }
 
 verify_tested_trial() {

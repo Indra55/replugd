@@ -4,38 +4,42 @@ set -euo pipefail
 export PATH=/usr/bin LC_ALL=C
 umask 077
 exec 2>&1
-(( EUID == 0 && $# == 1 ))
+(( EUID == 0 && ($# == 1 || $# == 2) ))
 # shellcheck source=arch/trial/inputs.sh
 source "$(dirname "$0")/inputs.sh"
-cd "$1"
+# shellcheck source=arch/trial/menu.sh
+source "$(dirname "$0")/menu.sh"
 fail() { echo "STOP. $*" >&2; exit 1; }
 trap 'echo "Installation stopped at line $LINENO." >&2' ERR
+menu_option=''
+if (( $# == 2 )); then
+    "$(dirname "$0")/preflight" "$1" "$2"
+    menu_option=--alongside
+    img=$alongside_img
+fi
+cd -- "$1"
 verify_tested_trial || fail "Rehearsal missing or out of date."
+trial_menu "$menu_option" | cmp -s - custom.cfg || fail "Rehearsed entry and installation mode differ."
 manifest=$(sha256sum sums)
 boot_files=$(sha256sum custom.cfg initramfs-linux-usbroot.img)
 verify_trial_mounts || fail "Enrolled mounts changed."
-root_id=$(jq -er '.volumes[] | select(.name=="root") | .uuid' stage/etc/usb-root.json)
-[[ -s /boot/initramfs-linux.img && -f /boot/grub/grub.cfg && ! -L /boot/grub ]] || fail "Normal boot files missing."
-grep -Eq '^[[:space:]]*source .*custom[.]cfg' /boot/grub/grub.cfg || fail "GRUB does not include custom.cfg."
-grep -Eq '^[[:space:]]*initrd[[:space:]].*initramfs-linux[.]img' /boot/grub/grub.cfg || fail "Normal initramfs missing from menu."
-grep -Fq "root=UUID=$root_id" /boot/grub/grub.cfg || fail "Normal root missing from menu."
-grub-script-check /boot/grub/grub.cfg
-grub-script-check custom.cfg
-img=/boot/initramfs-linux-usbroot.img
-cfg=/boot/grub/custom.cfg
-for dest in "$cfg" "$img"; do
-    [[ ! -e $dest && ! -L $dest ]] || fail "$dest already exists."
-done
+check_normal_menu
 baseline=$(sha256sum /boot/grub/grub.cfg /boot/initramfs-linux.img /boot/vmlinuz-linux /etc/fstab)
+if [[ $img == "$alongside_img" ]]; then
+    baseline+=$'\n'$(sha256sum "$original_img")
+    if grep -Eq 'replugd-ssd-trial|initramfs-linux-replugd' /boot/grub/grub.cfg; then fail "Duplicate SSD trial reference."; fi
+fi
 temp=$(mktemp -d /boot/.usbroot.XXXXXXXX)
 cleanup() {
     local rc=$?
     trap - EXIT ERR
     if (( rc != 0 )); then
-        if [[ "$cfg" -ef "$temp/custom.cfg" ]]; then rm -- "$cfg"; fi
+        if [[ "$cfg" -ef "$temp/combined" ]]; then
+            if [[ -e $temp/before ]]; then mv -T "$temp/before" "$cfg"; else rm -- "$cfg"; fi
+        fi
         if [[ "$img" -ef "$temp/initramfs-linux-usbroot.img" ]]; then rm -- "$img"; fi
     fi
-    rm -f -- "$temp/custom.cfg" "$temp/initramfs-linux-usbroot.img"
+    rm -f -- "$temp"/{custom.cfg,initramfs-linux-usbroot.img,combined,before,new}
     rmdir "$temp"
     exit "$rc"
 }
@@ -43,15 +47,18 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 install -m600 custom.cfg initramfs-linux-usbroot.img "$temp/"
 (cd "$temp" && printf '%s\n' "$boot_files" | sha256sum -c -)
+trial_menu "$menu_option" | cmp -s - "$temp/custom.cfg" || fail "Staged menu changed."
 verify_tested_trial || fail "Rehearsal changed during installation."
 printf '%s\n' "$manifest" | sha256sum -c -
 verify_trial_mounts || fail "Enrolled mounts changed during installation."
-grub-script-check "$temp/custom.cfg"
+build_menu
 ln -T "$temp/initramfs-linux-usbroot.img" "$img"
 sync -f /boot
-ln -T "$temp/custom.cfg" "$cfg"
+publish_menu
 sync -f /boot
-cmp custom.cfg "$cfg"
+cmp "$temp/combined" "$cfg"
+inspect_menu
+[[ $(digest "$kernel") == "$kernel_hash" ]]
 cmp initramfs-linux-usbroot.img "$img"
 echo "$baseline" | sha256sum -c -
 echo 'INSTALLED. Normal boot files unchanged. No reboot requested.'

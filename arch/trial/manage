@@ -5,12 +5,19 @@ umask 077
 fail() { echo "STOP. $*" >&2; exit 1; }
 # shellcheck source=arch/trial/menu.sh
 source "$(dirname "$0")/menu.sh"
-(( EUID == 0 && $# == 1 )) || fail "Usage: sudo ./arch/trial/manage status"
+(( EUID == 0 && $# == 1 )) || fail "Usage: sudo ./arch/trial/manage status|rollback"
 case $1 in
     status)
         inspect_menu
         [[ $(digest "$kernel") == "$kernel_hash" ]] || fail "Stale trial kernel. Boot normally, rebuild and rehearse."
         echo 'Installed menu, image and kernel match the rehearsal.'
         ;;
-    *) fail "Expected status." ;;
+    rollback)
+        if grep -qw 'usbroot=1' /proc/cmdline; then fail "Boot the normal entry before rollback."; fi
+        temp=$(mktemp -d /boot/.usbroot.XXXXXXXX)
+        trap 'rm -f -- "$temp/before" "$temp/remaining"; rmdir "$temp"' EXIT
+        rollback_menu
+        echo 'Removed the managed trial entry and image.'
+        ;;
+    *) fail "Expected status or rollback." ;;
 esac

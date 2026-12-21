@@ -1,0 +1,142 @@
+#!/usr/bin/bash
+# Run the installer and rollback against a private tree, never the host boot directory.
+set -euo pipefail
+(( EUID != 0 ))
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d /tmp/usb-upgrade.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+cp arch/trial/{install,inputs.sh,manage,menu.sh,preflight} "$work/"
+cd "$work"
+mkdir -p boot/grub stage/etc
+sed -i "s|/boot|$work/boot|g; s|/etc/fstab|$work/fstab|g; s|EUID == 0|EUID != 0|g; s|/proc/cmdline|$work/cmdline|g" install manage menu.sh preflight
+sed -i 's|../../target/release/replugd|mock-disk|' preflight
+cat >mock-disk <<'MOCK'
+#!/usr/bin/bash
+[[ $1 == verify-trial-disk ]] && cmp - stage/etc/usb-root.json
+MOCK
+chmod +x mock-disk
+sed -i "s|^trial_kernel=.*|trial_kernel=$work/boot/vmlinuz-linux|;s|/etc/fstab|$work/fstab|g" inputs.sh
+# Mount identity rejection has its own fixture in trial-verification.
+echo 'verify_trial_mounts() { return 0; }' >>inputs.sh
+# shellcheck source=arch/trial/inputs.sh
+source ./inputs.sh
+: >cmdline
+echo stock >boot/initramfs-linux.img
+echo old >boot/vmlinuz-linux
+echo mounts >fstab
+cat >boot/grub/grub.cfg <<'GRUB'
+menuentry 'Normal' {
+    linux /vmlinuz-linux root=UUID=mock-root
+    initrd /initramfs-linux.img
+}
+source custom.cfg
+GRUB
+echo '{"volumes":[{"name":"root","uuid":"mock-root"},{"name":"boot","uuid":"mock-boot"}]}' >stage/etc/usb-root.json
+printf '%s\n' "$trial_args" >args
+trial_menu >custom.cfg
+echo image >initramfs-linux-usbroot.img
+echo TRIAL_PASSED >serial.log
+sha256sum boot/grub/grub.cfg boot/initramfs-linux.img fstab >normal
+rehearse() {
+    trial_manifest >sums
+    sha256sum sums >tested
+}
+refuse() {
+    if "$@" >log 2>&1; then echo "Unexpected success: $*"; exit 1; fi
+}
+menu=boot/grub/custom.cfg
+image=boot/initramfs-linux-usbroot.img
+rehearse
+mkdir legacy
+cp custom.cfg initramfs-linux-usbroot.img serial.log legacy/
+(
+    cd legacy
+    sha256sum custom.cfg initramfs-linux-usbroot.img "$trial_kernel" "$work/fstab" >sums
+    sha256sum sums >tested
+)
+cp custom.cfg "$menu"
+cp initramfs-linux-usbroot.img "$image"
+sha256sum "$menu" "$image" >before
+./preflight "$work" legacy
+refuse ./preflight "$work"
+refuse ./install "$work" legacy
+trial_menu --alongside >custom.cfg
+echo new-image >initramfs-linux-usbroot.img
+rehearse
+separate=boot/initramfs-linux-replugd.img
+refuse ./install "$work"
+echo occupied >"$separate"
+refuse ./install "$work" legacy
+grep -qx occupied "$separate"
+rm "$separate"
+./install "$work" legacy
+./manage status
+cmp initramfs-linux-usbroot.img "$separate"
+cmp legacy/initramfs-linux-usbroot.img "$image"
+head -n "$(wc -l <legacy/custom.cfg)" "$menu" | cmp - legacy/custom.cfg
+[[ $(grep -c '^menuentry ' "$menu") == 2 ]]
+refuse ./install "$work" legacy
+echo changed >>"$separate"
+refuse ./manage rollback
+cp initramfs-linux-usbroot.img "$separate"
+./manage rollback
+[[ ! -e $separate ]]
+sha256sum -c before
+sed '/^publish_menu$/a false' install >fail-install
+chmod +x fail-install
+refuse ./fail-install "$work" legacy
+[[ ! -e $separate ]]
+sha256sum -c before
+echo changed >>"$menu"
+refuse ./preflight "$work" legacy
+refuse ./install "$work" legacy
+cp legacy/custom.cfg "$menu"
+echo changed >>"$image"
+refuse ./preflight "$work" legacy
+refuse ./install "$work" legacy
+cp legacy/initramfs-linux-usbroot.img "$image"
+: >legacy/tested
+refuse ./preflight "$work" legacy
+refuse ./install "$work" legacy
+sha256sum -c before
+[[ ! -e $separate ]]
+echo 'PASS side-by-side install, failure cleanup and legacy preservation'
+trial_menu >custom.cfg
+rehearse
+rm "$image"
+printf "menuentry 'Other' {\n    echo ok\n}" >other
+cp other "$menu"
+./preflight "$work"
+./install "$work"
+./preflight "$work"
+./manage status
+echo upgraded >boot/vmlinuz-linux
+refuse ./manage status
+grep -q 'Stale trial kernel' log
+./manage rollback
+cmp other "$menu"
+refuse ./install "$work"
+echo rebuilt >initramfs-linux-usbroot.img
+rehearse
+./install "$work"
+./manage status
+printf "menuentry 'Later' {\n    echo later\n}\n" >later
+cat later >>"$menu"
+cp "$menu" saved
+sed -i 's/experimental/edited/' "$menu"
+refuse ./manage rollback
+cmp initramfs-linux-usbroot.img boot/initramfs-linux-usbroot.img
+cp saved "$menu"
+./manage rollback
+{ cat other; echo; cat later; } | cmp - "$menu"
+rm "$menu"
+./install "$work"
+./manage rollback
+[[ ! -e $menu && ! -e boot/initramfs-linux-usbroot.img ]]
+cp other "$menu"
+sed -i '/^publish_menu$/a false' install
+refuse ./install "$work"
+cmp other "$menu"
+[[ ! -e boot/initramfs-linux-usbroot.img ]]
+sha256sum -c normal
+echo 'PASS upgrade, stale rehearsal, menu preservation, failure cleanup and rollback'

@@ -2,13 +2,18 @@
 # Prepare an optional boot entry. Never write to /boot from this builder.
 set -euo pipefail
 (( EUID != 0 ))
+menu_option=''
+if [[ ${1:-} == --alongside ]]; then
+    menu_option=--alongside
+    shift
+fi
 [[ $# == 0 || ( $# == 1 && $1 == --exclusive-custody ) ]] || exit 2
 cd "$(dirname "$0")/../.."
 source arch/trial/inputs.sh
 umask 077
 state=${XDG_STATE_HOME:-$HOME/.local/state}/usb-root
 cmp "$trial_kernel" "/usr/lib/modules/$(uname -r)/vmlinuz"
-[[ ! -e /etc/fstab.initramfs && ! -e /boot/grub/custom.cfg ]]
+[[ ! -e /etc/fstab.initramfs ]]
 [[ $(awk '!/^($|#)/ {print $2}' /etc/fstab | sort | xargs) == '/ /boot /boot/efi /home' ]]
 ./arch/build
 mkdir -p "$state"
@@ -31,7 +36,7 @@ HOOKS+=(usb-root)
 CONF
 mkinitcpio --nopost -c "$out/config" -g "$out/initramfs-linux-usbroot.img"
 printf '%s\n' "$trial_args" > args
-trial_menu > custom.cfg
+trial_menu "$menu_option" > custom.cfg
 grub-script-check custom.cfg
 trial_manifest > sums
 echo "$out" > "$state/last-trial"

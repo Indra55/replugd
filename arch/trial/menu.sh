@@ -24,6 +24,50 @@ menu_base() {
     [[ ! -e $cfg || -f $cfg ]] || fail "Unexpected menu type or hard link."
 }
 
+build_menu() {
+    local prior=absent separator=0
+    : "${temp:?missing boot staging directory}"
+    menu_base
+    [[ ! -e $img ]] || fail "Trial image exists. Inspect and roll back the previous entry first."
+    if [[ $img == "$alongside_img" ]]; then
+        [[ -f $cfg && -f $original_img ]] || fail "Legacy boot files missing."
+    else
+        [[ ! -e $alongside_img ]] || fail "Separate trial image already present."
+    fi
+    if [[ -e $cfg ]]; then
+        [[ $(stat -c %h "$cfg") == 1 ]] || fail "Hard-linked menu."
+        cp -p -- "$cfg" "$temp/before"
+        if [[ $img == "$alongside_img" ]]; then
+            # Accept only the complete original entry with the same boot UUID.
+            trial_menu | cmp -s - "$temp/before" || fail "Unexpected legacy menu."
+        elif grep -Eq 'usbroot-trial|initramfs-linux-usbroot|replugd-ssd-trial|initramfs-linux-replugd|# replugd-' "$temp/before"; then
+            fail "Existing trial references. Inspect the menu first."
+        fi
+        prior=present
+        if [[ -s $cfg && -n $(tail -c1 "$cfg") ]]; then separator=1; fi
+        cp -p "$temp/before" "$temp/combined"
+    fi
+    {
+        if (( separator )); then printf '\n'; fi
+        printf '# replugd-begin %s %s %s %s %s\n' "$prior" "$separator" "$(digest "$kernel")" \
+            "$(digest "$temp/initramfs-linux-usbroot.img")" "$(digest "$temp/custom.cfg")"
+        cat "$temp/custom.cfg"
+        echo '# replugd-end'
+    } >> "$temp/combined"
+    grub-script-check "$temp/combined"
+}
+
+publish_menu() {
+    # Keep the inode for conditional rollback on a late installation failure.
+    ln -T "$temp/combined" "$temp/new"
+    if [[ -f $temp/before ]]; then
+        cmp "$temp/before" "$cfg"
+        mv -T "$temp/new" "$cfg"
+    else
+        ln -T "$temp/new" "$cfg"
+    fi
+}
+
 inspect_menu() {
     menu_base
     [[ -f $cfg ]] || fail "Managed menu missing."
@@ -48,4 +92,31 @@ inspect_menu() {
     esac
     [[ -f $img ]] || fail "Managed image missing."
     [[ $(digest "$img") == "$image_hash" ]] || fail "Edited trial image."
+}
+
+rollback_menu() {
+    menu_base
+    [[ -f $cfg && $(stat -c %h "$cfg") == 1 ]] || fail "Missing or hard-linked menu."
+    cp -p "$cfg" "$temp/before"
+    inspect_menu
+    # Preserve a missing final newline unless another entry now follows.
+    cp -p "$temp/before" "$temp/remaining"
+    {
+        if (( separator )) && [[ $(wc -l <"$temp/before") == "$last" ]] && [[ -z $(tail -c1 "$temp/before") ]]; then
+            head -n "$((first-1))" "$temp/before" | head -c -1
+        else
+            head -n "$((first-1))" "$temp/before"
+        fi
+        tail -n "+$((last+1))" "$temp/before"
+    } > "$temp/remaining"
+    if grep -qE '^[[:space:]]*[^[:space:]#]' "$temp/remaining"; then grub-script-check "$temp/remaining"; fi
+    cmp "$temp/before" "$cfg"
+    if [[ $prior == absent && ! -s $temp/remaining ]]; then
+        rm -- "$cfg"
+    else
+        mv -T "$temp/remaining" "$cfg"
+    fi
+    sync -f /boot
+    rm -- "$img"
+    sync -f /boot
 }

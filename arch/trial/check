@@ -2,7 +2,9 @@
 # Read-only inspection after booting the trial entry. Never inject a fault.
 set -euo pipefail
 stop() { echo "STOP. Leave the SSD connected. $*" >&2; exit 1; }
+here=$(dirname "$0")
 if (( EUID == 0 )); then
+    "$here/manage" status || stop "Check the installed trial."
     bin=/run/usb-root/usr/bin/replugd
 else
     bin="$here/../../target/release/replugd"
