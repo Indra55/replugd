@@ -53,7 +53,14 @@ echo TRIAL_PAUSED
 for fd in 3 4 5 6; do echo after >&"$fd"; done
 exec 3>&- 4>&- 5>&- 6>&-
 # Only this disposable QEMU guest returns a known synthetic disk.
-if [ -n "${console_pid:-}" ]; then
+if [ -f /automatic ]; then
+    # An automatic rehearsal must never supply an approval.
+    until $b grep -qx online /run/usb-root/state; do
+        [ ! -e /run/usb-root/pending ] && [ ! -e /run/usb-root/approve ] || exit 1
+        $b sleep 0.1
+    done
+    echo TRIAL_AUTOMATIC
+elif [ -n "${console_pid:-}" ]; then
     until [ -s /run/usb-root/pending ]; do $b sleep 0.1; done
     read -r ticket </run/usb-root/pending
     echo "TRIAL_CODE_$(echo "${ticket##*:}" | $b cut -c1-4)"

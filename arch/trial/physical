@@ -4,11 +4,13 @@ set -euo pipefail
 export PATH=/usr/bin LC_ALL=C
 umask 077
 stop() { echo "STOP. Keep the SSD connected. $*" >&2; exit 1; }
-[[ $EUID == 0 && $# == 0 ]] || stop 'Run sudo ./arch/trial/physical'
+[[ $EUID == 0 && ( $# == 0 || ( $# == 1 && $1 == --automatic ) ) ]] || stop 'Run sudo ./arch/trial/physical'
 cd -- "$(dirname "$0")/../.."
 ./arch/trial/check
 r=/run/usb-root
-jq -e '.profile.exclusive_custody == false' "$r/session.json" >/dev/null ||
+automatic=false
+if [[ ${1:-} == --automatic ]]; then automatic=true; fi
+jq -e --argjson auto "$automatic" '.profile.exclusive_custody == $auto' "$r/session.json" >/dev/null ||
     stop 'Wrong reconnect policy for this test.'
 [[ $(findmnt -nr -T /run -o FSTYPE) == tmpfs ]] || stop '/run is not in RAM.'
 config=arch/trial/physical.local.json
@@ -35,14 +37,16 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-[[ $(</sys/class/tty/tty0/active) == tty1 ]] || stop 'Start on the desktop on tty1.'
-[[ -c /dev/tty9 ]] || stop 'Missing tty9.'
-if systemctl is-active --quiet getty@tty9.service || fuser -s /dev/tty9; then
-    stop 'tty9 is busy.'
+if [[ $automatic == false ]]; then
+    [[ $(</sys/class/tty/tty0/active) == tty1 ]] || stop 'Start on the desktop on tty1.'
+    [[ -c /dev/tty9 ]] || stop 'Missing tty9.'
+    if systemctl is-active --quiet getty@tty9.service || fuser -s /dev/tty9; then
+        stop 'tty9 is busy.'
+    fi
+    install -m700 target/replugd-console "$dir/console"
+    readelf -lW "$dir/console" | awk '/INTERP/ {bad=1} /LOAD/ {seen=1} END {exit bad || !seen}' ||
+        stop 'The console must be statically linked.'
 fi
-install -m700 target/replugd-console "$dir/console"
-readelf -lW "$dir/console" | awk '/INTERP/ {bad=1} /LOAD/ {seen=1} END {exit bad || !seen}' ||
-    stop 'The console must be statically linked.'
 # Compare data through file descriptors held across the outage, without
 # generating a write workload on the daily driver.
 [[ $(findmnt -nr -T /usr/bin/bash -o SOURCE) == /dev/mapper/usbroot-root &&
@@ -53,10 +57,33 @@ root_sum=$(sha256sum </usr/bin/bash)
 home_sum=$(sha256sum <target/release/replugd)
 sync
 echo "$model via /dev/$disk, disk sequence $before."
-echo 'Opening the recovery screen. Keep the SSD connected until UNPLUG.'
-echo 'The desktop returns automatically. Wait here for PASS after recovery.'
-systemd-inhibit --what=sleep:idle --mode=block --why='Supervised USB root trial' \
-    "$PWD/arch/trial/start-console" "$disk" || stop 'Console cancelled or failed.'
+if [[ $automatic == true ]]; then
+    # The GUI and this shell can freeze. Only the existing RAM watcher
+    # handles recovery. Never create, copy or approve a ticket here.
+    prior=$(cat "$r/detected.cs" 2>/dev/null || true)
+    [[ $(<"/sys/block/$disk/diskseq") == "$before" && $(<"$r/state") == online ]] ||
+        stop 'The drive changed before the test.'
+    echo 'UNPLUG only the identified USB SSD once now. Count 2 seconds and reconnect it to the same port EVEN IF FROZEN.'
+    echo 'Keep it connected after that. No code or second unplug.'
+    for ((i=0; i<450; ++i)); do
+        if [[ -s $r/detected.cs && $(<"$r/detected.cs") != "$prior" &&
+              $(<"$r/state") == online && $(<"$r/freeze-state") == thawed ]] &&
+           "$r/usr/bin/replugd" status | grep -q '^healthy '; then break; fi
+        sleep 0.1
+    done
+    (( i < 450 )) || stop 'Recovery not confirmed.'
+    previous=0
+    for event in detected frozen verified approved reinstated online; do
+        time=$(<"$r/$event.cs")
+        [[ $time =~ ^[0-9]+$ && $time -ge $previous ]] || stop "Missing or stale $event."
+        previous=$time
+    done
+else
+    echo 'Opening the recovery screen. Keep the SSD connected until UNPLUG.'
+    echo 'The desktop returns automatically. Wait here for PASS after recovery.'
+    systemd-inhibit --what=sleep:idle --mode=block --why='Supervised USB root trial' \
+        "$PWD/arch/trial/start-console" "$disk" || stop 'Console cancelled or failed.'
+fi
 ./arch/trial/check
 slaves=(/sys/class/block/"${link##*/}"/slaves/*)
 (( ${#slaves[@]} == 1 )) || stop 'Ambiguous returning disk.'

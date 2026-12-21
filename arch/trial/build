@@ -3,7 +3,12 @@
 set -euo pipefail
 (( EUID != 0 ))
 menu_option=''
-if [[ ${1:-} == --alongside ]]; then
+prior_stage=''
+if [[ ${1:-} == --auto-from && $# == 2 ]]; then
+    menu_option=--auto
+    prior_stage=$(realpath -e -- "$2")
+    shift 2
+elif [[ ${1:-} == --alongside ]]; then
     menu_option=--alongside
     shift
 fi
@@ -13,6 +18,9 @@ source arch/trial/inputs.sh
 umask 077
 state=${XDG_STATE_HOME:-$HOME/.local/state}/usb-root
 cmp "$trial_kernel" "/usr/lib/modules/$(uname -r)/vmlinuz"
+if [[ -n $prior_stage ]]; then
+    (cd "$prior_stage" && verify_tested_trial)
+fi
 [[ ! -e /etc/fstab.initramfs ]]
 [[ $(awk '!/^($|#)/ {print $2}' /etc/fstab | sort | xargs) == '/ /boot /boot/efi /home' ]]
 ./arch/build
@@ -23,7 +31,13 @@ export MKINITCPIO_INSTALL="$USBROOT_PREFIX/usr/lib/initcpio/install:/usr/lib/ini
 mkdir -p "$USBROOT_PREFIX/etc/udev/rules.d"
 tar -xf dist/replugd-arch-x86_64.tar.gz -C "$USBROOT_PREFIX"
 cd "$out"
-stage/usr/bin/replugd trial-profile "$@" > stage/etc/usb-root.json
+if [[ -n $prior_stage ]]; then
+    # A protected boot exposes maps. Reuse the verified direct enrollment
+    # and require a fresh physical comparison at install from ordinary Arch.
+    jq -e '.exclusive_custody = true' "$prior_stage/stage/etc/usb-root.json" >stage/etc/usb-root.json
+else
+    stage/usr/bin/replugd trial-profile "$@" > stage/etc/usb-root.json
+fi
 jq -e '(.volumes | map(.name) | sort) == ["boot","efi","home","root"]' stage/etc/usb-root.json >/dev/null
 stage/usr/bin/replugd rules <stage/etc/usb-root.json >stage/etc/udev/rules.d/99-usb-root.rules
 udevadm verify "$out/stage/etc/udev/rules.d/99-usb-root.rules"

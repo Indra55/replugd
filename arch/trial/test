@@ -67,6 +67,9 @@ uuidgen | tr -d '-' >tree/etc/machine-id
 swap_id=$(uuidgen)
 echo "UUID=$swap_id none swap defaults 0 0" >tree/etc/fstab
 install -m755 "$repo/arch/trial/session" tree/probe
+if jq -e '.exclusive_custody == true' "$profile" >/dev/null; then
+    touch tree/automatic
+fi
 sed 's/^Wants=.*/Requires=systemd-udevd.service local-fs.target boot-efi.mount/;s/^After=.*/After=systemd-udevd.service local-fs.target boot-efi.mount/' "$repo/arch/test/probe.service" > tree/usr/lib/systemd/system/probe.service
 tar --owner=0 --group=0 -cf tree.tar -C tree .
 disk_bytes=$(($(jq .sectors "$profile") * 512))
@@ -114,6 +117,7 @@ stick="usb-storage,id=stick,drive=media,serial=$(jq -r .serial "$profile"),write
     -append "$trial_args console=ttyS0 panic=1 systemd.log_target=console systemd.log_color=no systemd.unit=probe.service" \
     -S >monitor.log
 grep '^TRIAL' "$log"
+if [[ -f tree/automatic ]]; then grep -q '^TRIAL_AUTOMATIC' "$log"; fi
 awk '/^TRIAL_READY/ { ready=1 }
      /^TRIAL_PAUSED/ && ready { paused=1 }
      /^TRIAL_RESUMED/ && paused { resumed=1 }

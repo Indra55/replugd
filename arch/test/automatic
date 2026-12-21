@@ -1,0 +1,99 @@
+#!/usr/bin/bash
+# Exercise installation, promotion and rollback with temporary boot files only.
+set -euo pipefail
+(( EUID != 0 ))
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d /tmp/replugd-auto.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+cp arch/trial/{auto,automatic.sh,menu.sh,inputs.sh} "$work/"
+cd "$work"
+mkdir -p boot/grub/x86_64-efi runtime/usr/bin stage/{usr/bin,etc} state
+sed -i "s|/boot|$work/boot|g;s|/etc/fstab|$work/fstab|g;s|EUID == 0|EUID != 0|;s|/proc/cmdline|$work/cmdline|;s|^state=.*|state=$work/state|;s|^runtime=.*|runtime=$work/runtime|;s|^export PATH=|export PATH=$work:|" auto menu.sh
+# shellcheck disable=SC2016
+sed -i 's|../../target/release/replugd|mock-disk|;s|"/usr/lib/modules/$(uname -r)/vmlinuz"|"$kernel"|' auto
+sed -i "s|^trial_kernel=.*|trial_kernel=$work/boot/vmlinuz-linux|;s|/etc/fstab|$work/fstab|g" inputs.sh
+echo 'verify_trial_mounts() { return 0; }' >>inputs.sh
+# shellcheck source=arch/trial/inputs.sh
+source ./inputs.sh
+cat >mock-disk <<'MOCK'
+#!/usr/bin/bash
+[[ $1 == verify-trial-disk ]] && cmp - stage/etc/usb-root.json
+MOCK
+cat >systemd-inhibit <<'MOCK'
+#!/usr/bin/bash
+[[ ${!#} == --automatic && -f passed ]]
+MOCK
+chmod +x mock-disk systemd-inhibit
+echo "$work" >state/last-trial
+echo normal >cmdline
+echo kernel >boot/vmlinuz-linux
+echo stock >boot/initramfs-linux.img
+echo modules | tee boot/grub/x86_64-efi/{hashsum,gcry_sha256}.mod >/dev/null
+echo filesystems >fstab
+cat >boot/grub/grub.cfg <<'GRUB'
+menuentry 'Arch' {
+    linux /vmlinuz-linux root=UUID=mock-root
+    initrd /initramfs-linux.img
+}
+source custom.cfg
+GRUB
+echo 'set existing_menu=yes' >boot/grub/custom.cfg
+echo '{"exclusive_custody":true,"volumes":[{"name":"root","uuid":"mock-root"},{"name":"boot","uuid":"B007-1234"}]}' >stage/etc/usb-root.json
+echo watcher >stage/usr/bin/replugd
+cp stage/usr/bin/replugd runtime/usr/bin/replugd
+jq '{profile:.}' stage/etc/usb-root.json >runtime/session.json
+echo "$trial_args" >args
+trial_menu --auto >custom.cfg
+echo auto >initramfs-linux-usbroot.img
+trial_manifest >sums
+sha256sum sums >tested
+sha256sum boot/grub/{custom.cfg,grub.cfg} boot/{vmlinuz-linux,initramfs-linux.img} >original
+refuse() {
+    if "$@" >log 2>&1; then echo "Unexpected success: $*"; exit 1; fi
+}
+dir=boot/replugd-auto
+echo TRIAL_PASSED >serial.log
+refuse ./auto install
+echo TRIAL_AUTOMATIC >>serial.log
+echo usbroot=1 >cmdline
+refuse ./auto install
+echo normal >cmdline
+sed '/^        publish$/a\        false' auto >fail-install
+chmod +x fail-install
+refuse ./fail-install install
+[[ ! -e $dir ]]
+sha256sum -c original
+./auto install
+refuse ./auto install
+./auto status
+refuse ./auto finish
+[[ ! -e $dir/default ]]
+touch passed
+echo usbroot=1 >cmdline
+refuse ./auto remove
+echo wrong >runtime/usr/bin/replugd
+refuse ./auto finish
+cp stage/usr/bin/replugd runtime/usr/bin/replugd
+./auto finish
+[[ -f $dir/default ]]
+refuse ./auto finish
+./auto disable
+[[ ! -e $dir/default ]]
+echo normal >cmdline
+touch "$dir/unrelated"
+refuse ./auto remove
+rm "$dir/unrelated"
+echo changed >>"$dir/initramfs.img"
+refuse ./auto remove
+cp initramfs-linux-usbroot.img "$dir/initramfs.img"
+echo upgraded >boot/vmlinuz-linux
+refuse ./auto status
+cp boot/grub/custom.cfg saved
+echo change >>boot/grub/custom.cfg
+refuse ./auto remove
+cp saved boot/grub/custom.cfg
+./auto remove
+[[ ! -e $dir ]]
+echo kernel >boot/vmlinuz-linux
+sha256sum -c original
+echo 'PASS automatic install, refusal, promotion, disable, stale kernel and rollback'

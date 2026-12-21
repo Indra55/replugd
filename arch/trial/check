@@ -4,7 +4,11 @@ set -euo pipefail
 stop() { echo "STOP. Leave the SSD connected. $*" >&2; exit 1; }
 here=$(dirname "$0")
 if (( EUID == 0 )); then
-    "$here/manage" status || stop "Check the installed trial."
+    if [[ -d /boot/replugd-auto ]] && jq -e '.profile.exclusive_custody == true' /run/usb-root/session.json >/dev/null; then
+        "$here/auto" status || stop "Check the automatic entry."
+    else
+        "$here/manage" status || stop "Check the installed trial."
+    fi
     bin=/run/usb-root/usr/bin/replugd
 else
     bin="$here/../../target/release/replugd"

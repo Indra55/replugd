@@ -9,6 +9,11 @@ trial_menu() {
         title='replugd SSD trial'
         id=replugd-ssd-trial
         image=initramfs-linux-replugd.img
+    elif [[ ${1:-} == --auto ]]; then
+        jq -e '.exclusive_custody == true' stage/etc/usb-root.json >/dev/null || return 1
+        title='replugd automatic'
+        id=replugd-auto
+        image=replugd-auto/initramfs.img
     fi
     boot_id=$(jq -er '.volumes[] | select(.name=="boot") | .uuid' stage/etc/usb-root.json) || return 1
     cat <<GRUB
@@ -30,7 +35,8 @@ verify_trial_inputs() {
     # Recreate the complete list so an older or incomplete manifest cannot pass.
     trial_manifest | cmp - sums || { echo 'Trial inputs changed. Rebuild and rehearse.' >&2; return 1; }
     printf '%s\n' "$trial_args" | cmp - args || return 1
-    trial_menu | cmp -s - custom.cfg || trial_menu --alongside | cmp -s - custom.cfg || return 1
+    trial_menu | cmp -s - custom.cfg || trial_menu --alongside | cmp -s - custom.cfg ||
+        trial_menu --auto | cmp -s - custom.cfg || return 1
 }
 
 verify_tested_trial() {

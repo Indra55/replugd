@@ -1,0 +1,59 @@
+#!/usr/bin/bash
+# Exercise the actual GRUB condition and default selection in one OVMF boot.
+set -euo pipefail
+(( EUID != 0 ))
+cd "$(dirname "$0")/../.."
+source arch/trial/automatic.sh
+source arch/test/qemu.sh
+export PATH="$PWD/.tools/usr/bin:$PATH"
+bios=/usr/share/edk2/x64/OVMF.4m.fd
+if [[ -f .tools$bios ]]; then bios=$PWD/.tools$bios; fi
+work=$(mktemp -d /tmp/auto-grub.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+cat >grub.cfg <<'GRUB'
+serial --unit=0 --speed=115200
+terminal_output serial
+menuentry 'ordinary' --id ordinary {
+    echo ORDINARY
+}
+GRUB
+cat >entry <<'GRUB'
+menuentry 'auto' --id replugd-auto {
+    echo AUTOMATIC
+}
+GRUB
+mkdir -p tree/{EFI/BOOT,replugd-auto}
+echo kernel >tree/vmlinuz-linux
+echo image >tree/replugd-auto/initramfs.img
+(cd tree && sha256sum vmlinuz-linux replugd-auto/initramfs.img >replugd-auto/SHA256SUMS)
+for mode in trial enabled once stale corrupt; do
+    echo 'set default=ordinary' >>grub.cfg
+    echo 'unset boot_once' >>grub.cfg
+    if [[ $mode == once ]]; then echo 'set boot_once=true' >>grub.cfg; fi
+    # Substitute paths so every scenario sees its own files on the same ESP.
+    cp -r tree/replugd-auto "tree/$mode"
+    cp tree/vmlinuz-linux "tree/linux-$mode"
+    sed -i "s@vmlinuz-linux@linux-$mode@g;s@replugd-auto/@$mode/@g" "tree/$mode/SHA256SUMS"
+    if [[ $mode != trial ]]; then touch "tree/$mode/default"; fi
+    if [[ $mode == stale ]]; then echo upgrade >"tree/linux-$mode"; fi
+    if [[ $mode == corrupt ]]; then echo damaged >"tree/$mode/initramfs.img"; fi
+    automatic_block B007-1234 entry | sed "s@/replugd-auto/@/$mode/@g" >>grub.cfg
+    echo "echo RESULT-$mode-\$default" >>grub.cfg
+done
+echo 'echo GRUB-DONE' >>grub.cfg
+echo halt >>grub.cfg
+grub-script-check grub.cfg
+grub-mkstandalone -O x86_64-efi --locales='' --fonts='' --themes='' \
+    --modules='serial normal search_fs_uuid fat part_gpt part_msdos hashsum gcry_sha256 test halt' \
+    -o tree/EFI/BOOT/BOOTX64.EFI boot/grub/grub.cfg=grub.cfg
+truncate -s 64M disk.raw
+mkfs.fat -F32 -i B0071234 disk.raw >/dev/null
+mcopy -si disk.raw tree/* ::
+timeout 90 "${qemu[@]}" -m 512M -serial file:serial.log -bios "$bios" -device VGA \
+    -device usb-storage,drive=media </dev/null >monitor.log || { tail -25 serial.log; exit 1; }
+grep -oE 'RESULT-[a-z-]+' serial.log
+grep -q 'GRUB-DONE' serial.log
+for mode in trial once stale corrupt; do grep -q "RESULT-$mode-ordinary" serial.log; done
+grep -q 'RESULT-enabled-replugd-auto' serial.log || { tail -25 serial.log; exit 1; }
+echo 'PASS automatic GRUB default and fallback'

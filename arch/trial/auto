@@ -1,0 +1,160 @@
+#!/usr/bin/bash -p
+# Separate, opt-in automatic entry. Never edit grub.cfg or the stock initramfs.
+set -euo pipefail
+export PATH=/usr/bin LC_ALL=C
+umask 077
+fail() { echo "STOP. Keep the SSD connected. $*" >&2; exit 1; }
+(( EUID == 0 && $# == 1 )) || fail "Usage: sudo ./arch/trial/auto install|finish|status|disable|remove"
+here=$(realpath -e -- "$(dirname "$0")")
+# shellcheck source=arch/trial/inputs.sh
+source "$here/inputs.sh"
+# shellcheck source=arch/trial/menu.sh
+source "$here/menu.sh"
+# shellcheck source=arch/trial/automatic.sh
+source "$here/automatic.sh"
+boot=/boot
+dir=$boot/replugd-auto
+state=$here/../../target/automatic/usb-root
+runtime=/run/usb-root
+menu_base
+[[ ! -L $dir && -f $cfg && $(stat -c %h "$cfg") == 1 ]] || fail "Unsafe or missing boot files."
+normal_boot() {
+    if grep -qw 'usbroot=1' /proc/cmdline; then fail 'Boot ordinary Arch first.'; fi
+}
+# The original two entries stay byte-for-byte intact. Only accept the
+# exact appended block, including its final newline, before removing it.
+verify_block() {
+    [[ -f $dir/block && -s $dir/block ]] || fail 'Automatic entry missing.'
+    [[ $(grep -c '^# BEGIN replugd-auto$' "$cfg") == 1 ]] || fail 'Missing or duplicate entry.'
+    tail -c "$(stat -c %s "$dir/block")" "$cfg" | cmp -s - "$dir/block" || fail 'Edited automatic entry.'
+    (cd "$dir" && sha256sum -c --status files.sha256) || fail 'Installed files changed.'
+}
+verify_current() {
+    verify_block
+    (cd "$boot" && sha256sum -c --status replugd-auto/SHA256SUMS) || fail 'Stale kernel or image. Boot ordinary Arch.'
+    grub-script-check "$cfg"
+}
+verify_running() {
+    verify_current
+    cmp "$kernel" "/usr/lib/modules/$(uname -r)/vmlinuz"
+    jq -e --slurpfile enrolled "$dir/profile.json" \
+        '.profile.exclusive_custody == true and .profile == $enrolled[0]' "$runtime/session.json" >/dev/null ||
+        fail 'Select Arch Linux (replugd automatic) first.'
+    [[ $(digest "$runtime/usr/bin/replugd") == "$(<"$dir/binary.sha256")" ]] || fail 'Different running watcher.'
+}
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if (( rc != 0 )) && [[ "$cfg" -ef "$tmp/combined" && -f $tmp/before ]]; then
+        mv -T "$tmp/before" "$cfg"
+        sync -f "$boot"
+    fi
+    if (( rc != 0 )) && [[ "$dir/block" -ef "$tmp/published" ]]; then
+        mv -T "$dir" "$tmp/auto"
+    fi
+    rm -rf -- "${tmp:?}"
+    exit "$rc"
+}
+begin_edit() {
+    tmp=$(mktemp -d "$boot/.replugd-auto.XXXXXXXX")
+    trap cleanup EXIT
+    trap 'exit 130' INT TERM HUP
+    cp -p "$cfg" "$tmp/before"
+    cp -p "$cfg" "$tmp/combined"
+}
+publish() {
+    grub-script-check "$tmp/combined"
+    cmp "$tmp/before" "$cfg"
+    ln -T "$tmp/combined" "$tmp/new"
+    mv -T "$tmp/new" "$cfg"
+    sync -f "$boot"
+    cmp "$tmp/combined" "$cfg"
+}
+case $1 in
+    install)
+        normal_boot
+        [[ ! -e $dir ]] || fail 'Automatic files already present.'
+        stage=$(<"$state/last-trial")
+        cd -- "$stage"
+        verify_tested_trial || fail 'Missing or stale rehearsal.'
+        trial_menu --auto | cmp -s - custom.cfg || fail 'Wrong menu or custody policy.'
+        grep -q '^TRIAL_AUTOMATIC' serial.log || fail 'Missing automatic VM recovery.'
+        verify_trial_mounts || fail 'Mounted partitions changed.'
+        "$here/../../target/release/replugd" verify-trial-disk <stage/etc/usb-root.json
+        cmp "$kernel" "/usr/lib/modules/$(uname -r)/vmlinuz"
+        check_normal_menu
+        if grep -q 'replugd-auto' "$cfg" "$boot/grub/grub.cfg"; then fail 'Conflicting automatic entry.'; fi
+        [[ -z $(tail -c1 "$cfg") ]] || fail 'Expected a newline after the existing menu.'
+        for module in hashsum gcry_sha256; do
+            [[ -s $boot/grub/x86_64-efi/$module.mod ]] || fail "Missing GRUB module $module."
+        done
+        baseline=$(sha256sum "$kernel" "$boot/grub/grub.cfg" "$boot/initramfs-linux.img" /etc/fstab)
+        begin_edit
+        dest=$tmp/auto
+        mkdir "$dest"
+        install -m600 initramfs-linux-usbroot.img "$dest/initramfs.img"
+        install -m600 stage/etc/usb-root.json "$dest/profile.json"
+        digest stage/usr/bin/replugd >"$dest/binary.sha256"
+        boot_id=$(jq -er '.volumes[] | select(.name=="boot") | .uuid' "$dest/profile.json")
+        automatic_block "$boot_id" custom.cfg >"$dest/block"
+        cat "$dest/block" >>"$tmp/combined"
+        {
+            printf '%s  vmlinuz-linux\n' "$(digest "$kernel")"
+            printf '%s  replugd-auto/initramfs.img\n' "$(digest "$dest/initramfs.img")"
+        } >"$dest/SHA256SUMS"
+        (cd "$dest" && sha256sum block SHA256SUMS profile.json binary.sha256 initramfs.img >files.sha256)
+        verify_tested_trial
+        cmp initramfs-linux-usbroot.img "$dest/initramfs.img"
+        cmp stage/etc/usb-root.json "$dest/profile.json"
+        ln "$dest/block" "$tmp/published"
+        mv -T "$dest" "$dir"
+        sync -f "$boot"
+        publish
+        verify_current
+        printf '%s\n' "$baseline" | sha256sum -c --status -
+        echo 'INSTALLED. Default unchanged. Reboot and select Arch Linux (replugd automatic).'
+        echo 'Then run sudo ./arch/trial/auto finish with the SSD connected.'
+        ;;
+    status)
+        verify_current
+        if [[ -f $dir/default ]]; then
+            echo 'Automatic default requested for this kernel and image.'
+        else
+            echo 'Automatic entry verified. Ordinary default unchanged.'
+        fi
+        ;;
+    finish)
+        verify_running
+        [[ ! -e $dir/default && ! -L $dir/default ]] || fail 'Already enabled. No repeat test.'
+        systemd-inhibit --what=sleep:idle --mode=block --why='Automatic USB root trial' "$here/physical" --automatic
+        verify_running
+        # Publish only after the physical run and the second verification.
+        ln -T "$dir/binary.sha256" "$dir/default"
+        sync -f "$boot"
+        echo 'ENABLED. Automatic recovery is selected when GRUB verifies the kernel and image.'
+        ;;
+    disable)
+        [[ -d $dir ]] || fail 'No automatic installation.'
+        rm -f -- "$dir/default"
+        sync -f "$boot"
+        echo 'Ordinary boot default restored.'
+        ;;
+    remove)
+        normal_boot
+        verify_block
+        [[ -z $(find "$dir" -mindepth 1 -maxdepth 1 ! \( -type f \( -name default -o \
+            -name files.sha256 -o -name block -o -name SHA256SUMS -o -name profile.json \
+            -o -name binary.sha256 -o -name initramfs.img \) \) -print -quit) ]] ||
+            fail 'Unexpected files in the automatic boot directory.'
+        begin_edit
+        head -c "-$(stat -c %s "$dir/block")" "$tmp/before" >"$tmp/combined"
+        publish
+        trap '' INT TERM HUP
+        mv -T "$dir" "$tmp/removed"
+        trap - EXIT INT TERM HUP
+        rm -rf -- "${tmp:?}"
+        sync -f "$boot"
+        echo 'Automatic entry removed. Original entries preserved.'
+        ;;
+    *) fail 'Expected install, finish, status, disable or remove.' ;;
+esac
