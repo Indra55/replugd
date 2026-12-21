@@ -1,0 +1,14 @@
+[Unit]
+Description=QEMU physical console probe
+DefaultDependencies=no
+[Service]
+Type=exec
+WorkingDirectory=/run/replugd-physical
+ExecStart=/run/replugd-physical/console sda
+TTYPath=/dev/tty9
+StandardInput=tty
+StandardOutput=tty
+StandardError=file:/dev/ttyS0
+TTYReset=yes
+NoNewPrivileges=yes
+OOMScoreAdjust=-900

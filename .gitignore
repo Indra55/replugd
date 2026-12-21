@@ -3,6 +3,7 @@
 /dist/
 
 # Local enrollment, boot files and test output
+/arch/trial/physical.local.json
 usb-root.json
 99-usb-root.rules
 custom.cfg

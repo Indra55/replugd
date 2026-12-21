@@ -2,7 +2,8 @@
 # Rehearse the exact initramfs and physical partition offsets with synthetic data.
 set -euo pipefail
 umask 077
-(( EUID != 0 && $# == 0 ))
+(( EUID != 0 ))
+[[ $# == 0 || ( $# == 1 && $1 == --console ) ]]
 cd "$(dirname "$0")/../.."
 repo=$PWD
 source arch/test/qemu.sh
@@ -50,6 +51,13 @@ FILES=(/usr/lib/udev/rules.d/{10-dm,13-dm-disk,95-dm-notify}.rules)
 BINARIES=(/usr/bin/dmsetup /usr/bin/fsck /usr/bin/e2fsck /usr/bin/fsck.ext4 /usr/bin/fsck.fat /usr/bin/fsck.vfat)
 MODULES=(vfat nls_iso8859-1)
 CONF
+if [[ ${1:-} == --console ]]; then
+    source "$repo/arch/test/console.sh"
+    qemu+=(-device VGA)
+    echo 'BINARIES+=(/usr/bin/chvt)' >>config
+    install -m755 "$repo/arch/trial/console" tree/console
+    install -Dm644 "$repo/arch/test/console.service" tree/usr/lib/systemd/system/replugd-physical.service
+fi
 mkinitcpio --nopost -d "$work/tree" -c "$work/config"
 rm -f tree/etc/initrd-release tree/init
 ln -sf /usr/lib/systemd/systemd tree/usr/bin/init
@@ -93,13 +101,15 @@ stick="usb-storage,id=stick,drive=media,serial=$(jq -r .serial "$profile"),write
     # Attach before starting the CPUs to keep the serial out of process arguments.
     echo "device_add $stick"
     echo cont
+    if [[ ${1:-} == --console ]]; then console_arm; fi
     wait_for "$log" TRIAL_READY "$failed"
     echo 'device_del stick'
     wait_for "$log" TRIAL_PAUSED "$failed"
     sleep 5
     echo "device_add $stick"
+    if [[ ${1:-} == --console ]]; then console_approve; fi
     wait_for "$log" TRIAL_PASSED "$failed"
-} | timeout 135 "${qemu[@]}" -m 1536M -serial "file:$log" \
+} | timeout 180 "${qemu[@]}" -m 1536M -serial "file:$log" \
     -kernel "$trial_kernel" -initrd "$stage/initramfs-linux-usbroot.img" \
     -append "$trial_args console=ttyS0 panic=1 systemd.log_target=console systemd.log_color=no systemd.unit=probe.service" \
     -S >monitor.log

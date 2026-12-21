@@ -1,0 +1,23 @@
+#!/usr/bin/bash -p
+# Start an isolated system service, never a scope in the desktop's slice.
+set -euo pipefail
+export PATH=/usr/bin
+(( EUID == 0 && $# == 1 ))
+[[ $1 =~ ^sd[a-z]+$ ]]
+# Switch while the disk is still present. The service owns tty9 throughout
+# the outage. This launcher may stay frozen until the watcher thaws users.
+[[ $(</sys/class/tty/tty0/active) == tty1 ]]
+return_to_desktop() {
+    if [[ $(</sys/class/tty/tty0/active) == tty9 ]]; then
+        chvt 1 || echo 'Press Ctrl+Alt+F1 to return to the desktop.' >/dev/tty9
+    fi
+}
+trap return_to_desktop EXIT
+chvt 9
+[[ $(</sys/class/tty/tty0/active) == tty9 ]]
+systemd-run --wait --unit=replugd-physical --collect --service-type=exec \
+    --slice=system.slice --property=TTYPath=/dev/tty9 --property=StandardInput=tty \
+    --property=StandardOutput=tty --property=StandardError=tty --property=TTYReset=yes \
+    --property=OOMScoreAdjust=-900 --property=NoNewPrivileges=yes \
+    --property=WorkingDirectory=/run/replugd-physical \
+    /run/replugd-physical/console "$1"

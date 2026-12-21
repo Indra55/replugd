@@ -1,8 +1,10 @@
 #!/usr/bin/bash
-# Exercise the real disk builder and offline checks with a simulated VM.
+# Exercise the disk builder and offline checks with a simulated or real VM.
 set -euo pipefail
 (( EUID != 0 ))
 cd "$(dirname "$0")/../.."
+[[ $# == 0 || ( $# == 1 && ( $1 == --qemu || $1 == --console ) ) ]] || exit 2
+repo=$PWD
 export PATH="$PWD/.tools/usr/bin:$PATH"
 work=$(mktemp -d /tmp/trial-verification.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
@@ -30,6 +32,36 @@ profile=stage/etc/usb-root.json
 cp profile.json "$profile"
 printf '%s\n' "$trial_args" > args
 trial_menu > custom.cfg
+if [[ ${1:-} == --qemu || ${1:-} == --console ]]; then
+    # Build with invented IDs, never the host profile or installed boot files.
+    (cd "$repo" && ./arch/build)
+    if [[ -d $repo/.tools ]]; then ln -s "$repo/.tools" .tools; fi
+    cp "/usr/lib/modules/$(uname -r)/vmlinuz" kernel
+    tar -xf "$repo/dist/replugd-arch-x86_64.tar.gz" -C stage
+    mkdir -p stage/etc/udev/rules.d
+    stage/usr/bin/replugd rules <"$profile" >stage/etc/udev/rules.d/99-usb-root.rules
+    export USBROOT_PREFIX=$work/stage
+    export MKINITCPIO_INSTALL="$USBROOT_PREFIX/usr/lib/initcpio/install:/usr/lib/initcpio/install"
+    cat >initrd.conf <<'CONF'
+MODULES=(vfat nls_cp437 nls_iso8859-1)
+BINARIES=(/usr/bin/fsck.fat /usr/bin/fsck.vfat)
+HOOKS=(base systemd usb-root)
+CONF
+    mkinitcpio --nopost -c "$work/initrd.conf" -g "$work/initramfs-linux-usbroot.img"
+    trial_manifest > sums
+    if [[ $1 == --console ]]; then
+        cp "$repo/arch/test/console.service" arch/test/
+        cp "$repo/arch/test/console.sh" arch/test/
+        rustc --edition=2024 -O -C target-feature=+crt-static -C strip=symbols \
+            "$repo/arch/trial/console.rs" -o arch/trial/console
+        bash arch/trial/test --console || { tail -45 serial.log; exit 1; }
+    else
+        bash arch/trial/test
+    fi
+    verify_tested_trial
+    echo 'PASS synthetic four-volume QEMU rehearsal'
+    exit
+fi
 trial_manifest > sums
 echo TRIAL_PASSED > serial.log
 sha256sum sums > tested

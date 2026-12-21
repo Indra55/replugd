@@ -1,0 +1,68 @@
+#!/usr/bin/bash -p
+# One supervised recovery. No raw writes or path manipulation.
+set -euo pipefail
+export PATH=/usr/bin LC_ALL=C
+umask 077
+stop() { echo "STOP. Keep the SSD connected. $*" >&2; exit 1; }
+[[ $EUID == 0 && $# == 0 ]] || stop 'Run sudo ./arch/trial/physical'
+cd -- "$(dirname "$0")/../.."
+./arch/trial/check
+r=/run/usb-root
+jq -e '.profile.exclusive_custody == false' "$r/session.json" >/dev/null ||
+    stop 'Wrong reconnect policy for this test.'
+[[ $(findmnt -nr -T /run -o FSTYPE) == tmpfs ]] || stop '/run is not in RAM.'
+config=arch/trial/physical.local.json
+[[ -f $config && ! -L $config ]] || stop 'Set up the local physical test configuration first.'
+power=$(jq -er '.power_supply | strings | select(test("^[a-zA-Z0-9_-]+$"))' "$config")
+model=$(jq -er '.model | strings | select(length > 0 and (test("[[:cntrl:]]") | not))' "$config")
+sectors=$(jq -er '.sectors | numbers | select(. > 0 and . == floor)' "$config")
+[[ $(<"/sys/class/power_supply/$power/online") == 1 ]] || stop 'Connect the laptop charger first.'
+# Follow the verified map, regardless of the boot-time sdX name.
+link=$(readlink -e /dev/mapper/usbroot-link)
+slaves=(/sys/class/block/"${link##*/}"/slaves/*)
+(( ${#slaves[@]} == 1 )) || stop 'Ambiguous backing disk.'
+disk=${slaves[0]##*/}
+[[ $disk =~ ^sd[a-z]+$ && $(lsblk -dn -o MODEL "/dev/$disk") == "$model" &&
+   $(lsblk -dn -o TRAN "/dev/$disk") == usb && $(<"/sys/block/$disk/size") == "$sectors" ]] ||
+    stop 'Expected the configured USB SSD.'
+before=$(<"/sys/block/$disk/diskseq")
+dir=/run/replugd-physical
+mkdir -m700 "$dir" || stop 'Another test is active.'
+cleanup() {
+    if ! systemctl is-active --quiet replugd-physical.service; then
+        rm -f -- "$dir/console"
+        rmdir -- "$dir"
+    fi
+}
+trap cleanup EXIT
+[[ $(</sys/class/tty/tty0/active) == tty1 ]] || stop 'Start on the desktop on tty1.'
+[[ -c /dev/tty9 ]] || stop 'Missing tty9.'
+if systemctl is-active --quiet getty@tty9.service || fuser -s /dev/tty9; then
+    stop 'tty9 is busy.'
+fi
+install -m700 target/replugd-console "$dir/console"
+readelf -lW "$dir/console" | awk '/INTERP/ {bad=1} /LOAD/ {seen=1} END {exit bad || !seen}' ||
+    stop 'The console must be statically linked.'
+# Compare data through file descriptors held across the outage, without
+# generating a write workload on the daily driver.
+[[ $(findmnt -nr -T /usr/bin/bash -o SOURCE) == /dev/mapper/usbroot-root &&
+   $(findmnt -nr -T target/release/replugd -o SOURCE) == /dev/mapper/usbroot-home ]] ||
+    stop 'Unexpected readback mounts.'
+exec 4</usr/bin/bash 5<target/release/replugd
+root_sum=$(sha256sum </usr/bin/bash)
+home_sum=$(sha256sum <target/release/replugd)
+sync
+echo "$model via /dev/$disk, disk sequence $before."
+echo 'Opening the recovery screen. Keep the SSD connected until UNPLUG.'
+echo 'The desktop returns automatically. Wait here for PASS after recovery.'
+systemd-inhibit --what=sleep:idle --mode=block --why='Supervised USB root trial' \
+    "$PWD/arch/trial/start-console" "$disk" || stop 'Console cancelled or failed.'
+./arch/trial/check
+slaves=(/sys/class/block/"${link##*/}"/slaves/*)
+(( ${#slaves[@]} == 1 )) || stop 'Ambiguous returning disk.'
+after=$(<"${slaves[0]}/diskseq")
+[[ $after != "$before" ]] || stop 'No new disk sequence.'
+[[ $(dd iflag=direct bs=1M status=none <&4 | sha256sum) == "$root_sum" ]] || stop 'Root readback failed.'
+[[ $(dd iflag=direct bs=1M status=none <&5 | sha256sum) == "$home_sum" ]] || stop 'Home readback failed.'
+echo "PASS. USB SSD recovered once ($before -> $after). Both open files matched by direct readback."
+echo 'Keep it connected. This does not verify write durability.'

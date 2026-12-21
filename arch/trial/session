@@ -30,6 +30,19 @@ while [ ! -s /run/tick ]; do $b sleep 0.1; done
 exec 3>/trial-data 4>/home/trial-data 5>/boot/trial-data 6>/boot/efi/trial-data
 for fd in 3 4 5 6; do echo before >&"$fd"; done
 $b sync
+if [ -x /console ]; then
+    $b mkdir -m700 /run/replugd-physical
+    $b cp /console /run/replugd-physical/console
+    until $b grep -q ' healthy$' /run/replugd/status; do $b sleep 0.1; done
+    chvt 9
+    [ "$($b cat /sys/class/tty/tty0/active)" = tty9 ]
+    systemctl start replugd-physical.service
+    console_pid=$(systemctl show -p MainPID --value replugd-physical.service)
+    [ "$console_pid" -gt 0 ]
+    until $b grep -q 'Type ready' /dev/vcs9; do kill -0 "$console_pid"; $b sleep 0.1; done
+    echo TRIAL_CONSOLE
+    until $b grep -q 'UNPLUG' /dev/vcs9; do kill -0 "$console_pid"; $b sleep 0.1; done
+fi
 echo TRIAL_READY
 until $b grep -qx 'frozen 1' "$cg/cgroup.events"; do $b sleep 0.1; done
 until $b grep -qx confirmed /run/usb-root/freeze-state; do $b sleep 0.1; done
@@ -40,12 +53,24 @@ echo TRIAL_PAUSED
 for fd in 3 4 5 6; do echo after >&"$fd"; done
 exec 3>&- 4>&- 5>&- 6>&-
 # Only this disposable QEMU guest returns a known synthetic disk.
-while ! $b grep -qx online /run/usb-root/state; do
-    if [ -s /run/usb-root/pending ]; then
-        $b cat /run/usb-root/pending > /run/usb-root/approve
-    fi
-    $b sleep 0.1
-done
+if [ -n "${console_pid:-}" ]; then
+    until [ -s /run/usb-root/pending ]; do $b sleep 0.1; done
+    read -r ticket </run/usb-root/pending
+    echo "TRIAL_CODE_$(echo "${ticket##*:}" | $b cut -c1-4)"
+    until $b grep -q RECOVERED /dev/vcs9; do $b sleep 0.1; done
+    $b grep -q 'No approval sent' /dev/vcs9
+    $b grep -q 'RECOVERED' /dev/vcs9
+    chvt 1
+    [ "$($b cat /sys/class/tty/tty0/active)" = tty1 ]
+    echo TRIAL_CONSOLE_PASSED
+else
+    while ! $b grep -qx online /run/usb-root/state; do
+        if [ -s /run/usb-root/pending ]; then
+            $b cat /run/usb-root/pending > /run/usb-root/approve
+        fi
+        $b sleep 0.1
+    done
+fi
 $b sync
 while [ "$tick" = "$($b wc -c </run/tick)" ]; do $b sleep 0.1; done
 until $b grep -qx 'frozen 0' "$cg/cgroup.events"; do $b sleep 0.1; done
