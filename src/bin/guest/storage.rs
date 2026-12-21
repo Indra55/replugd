@@ -1,7 +1,7 @@
 //! Guest-only fault injection and path admission. No udev or system mounts.
 use super::{disk, dm, wait_until};
 use anyhow::{Context, Result, ensure};
-use replugd::{DELAY_MS, Fault, SECTORS};
+use replugd::{DELAY_MS, Fault, SECTORS, lab};
 use std::{
     fs::{self, File},
     os::unix::fs::FileExt,
@@ -92,10 +92,10 @@ pub fn await_removal(current: &str, fault: Fault) -> Result<()> {
         ensure!(Instant::now() < deadline, "missed delayed request");
         thread::sleep(Duration::from_millis(5));
     }
-    println!("LAB pending");
+    println!("{}", lab::PENDING);
     absent(current)?;
     ensure!(delayed(fault)?, "request left delay before removal");
-    println!("LAB removed");
+    println!("{}", lab::REMOVED);
     Ok(())
 }
 
@@ -112,9 +112,9 @@ pub fn recover(id: [u8; 16], fault: Fault) -> Result<String> {
         let path = disk()?;
         let sequence = generation(&path)?;
         if uuid(&path)? != id {
-            println!("LAB rejected");
+            println!("{}", lab::REJECTED);
             absent(&path)?;
-            println!("LAB cleared");
+            println!("{}", lab::CLEARED);
             continue;
         }
 
@@ -122,13 +122,13 @@ pub fn recover(id: [u8; 16], fault: Fault) -> Result<String> {
         // name was reused between verification and reload, never activate it.
         dm(&["reload", "link", "--table", &normal(&path)])?;
         if inject_flap {
-            println!("LAB verifying");
+            println!("{}", lab::VERIFYING);
             absent(&path)?;
             inject_flap = false;
         }
         if generation(&path).ok() != Some(sequence) {
             dm(&["clear", "link"])?;
-            println!("LAB removed again");
+            println!("{}", lab::REMOVED_AGAIN);
             continue;
         }
         activate("link")?;

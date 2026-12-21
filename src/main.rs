@@ -3,7 +3,7 @@ mod power;
 mod qmp;
 
 use anyhow::{Context, Result, bail, ensure};
-use replugd::{BLOCK, DISK_BYTES, Fault, Scenario, record};
+use replugd::{BLOCK, DISK_BYTES, Fault, Scenario, lab, record};
 use std::{
     env,
     fs::File,
@@ -149,16 +149,16 @@ impl Guest {
     }
 
     fn baseline(&mut self, mode: &str) -> Result<()> {
-        self.expect("LAB ready")?;
+        self.expect(lab::READY)?;
         self.monitor.remove()?;
-        self.expect("LAB removed")?;
+        self.expect(lab::REMOVED)?;
         thread::sleep(Duration::from_secs(5));
         self.monitor.attach("media")?;
-        self.expect("LAB returned")?;
+        self.expect(lab::RETURNED)?;
         self.expect(if mode == "control" {
-            "LAB expected EIO"
+            lab::EXPECTED_EIO
         } else {
-            "LAB recovered"
+            lab::RECOVERED
         })
     }
 
@@ -171,22 +171,22 @@ impl Guest {
         self.witness(config, 0)?;
         for (index, fault) in config.faults.iter().enumerate() {
             println!("round {} of {}: {fault:?}", index + 1, config.faults.len());
-            self.expect("LAB pending")?;
+            self.expect(lab::PENDING)?;
             self.monitor.remove()?;
-            self.expect("LAB removed")?;
+            self.expect(lab::REMOVED)?;
             thread::sleep(Duration::from_millis(config.outage_ms));
             if *fault == Fault::WrongDisk {
                 self.monitor.attach("decoy")?;
-                self.expect("LAB rejected")?;
+                self.expect(lab::REJECTED)?;
                 self.monitor.check_decoy()?;
                 self.monitor.remove()?;
-                self.expect("LAB cleared")?;
+                self.expect(lab::CLEARED)?;
             }
             self.monitor.attach("media")?;
             if *fault == Fault::Flap {
-                self.expect("LAB verifying")?;
+                self.expect(lab::VERIFYING)?;
                 self.monitor.remove()?;
-                self.expect("LAB removed again")?;
+                self.expect(lab::REMOVED_AGAIN)?;
                 self.monitor.attach("media")?;
             }
             self.witness(config, index + 1)?;
@@ -201,7 +201,7 @@ impl Guest {
             println!("LAB guest killed after witnessed sync");
             Ok(())
         } else {
-            self.expect("LAB unmounted")
+            self.expect(lab::UNMOUNTED)
         }
     }
 }
@@ -253,7 +253,7 @@ fn run(mode: &str) -> Result<()> {
                 copy.sync_all()?;
             }
             verify_decoy(&root.join("decoy.raw"))?;
-            Guest::boot(root, &kernel, &format!("inspect-{mode}"))?.expect("LAB verified")?;
+            Guest::boot(root, &kernel, &format!("inspect-{mode}"))?.expect(lab::VERIFIED)?;
         }
     }
     dir.close()?;
@@ -261,36 +261,36 @@ fn run(mode: &str) -> Result<()> {
 }
 
 fn root_trial(root: &Path, kernel: &Path) -> Result<()> {
-    Guest::boot(root, kernel, "provision")?.expect("LAB provisioned")?;
+    Guest::boot(root, kernel, "provision")?.expect(lab::PROVISIONED)?;
     let mut session = Guest::boot(root, kernel, "root")?;
-    session.expect("LAB root mounted")?;
-    for phase in ["LAB pending", "LAB live"] {
+    session.expect(lab::ROOT_MOUNTED)?;
+    for phase in [lab::PENDING, lab::LIVE] {
         session.expect(phase)?;
-        if phase == "LAB live" {
+        if phase == lab::LIVE {
             thread::sleep(Duration::from_millis(350));
         }
         session.monitor.remove()?;
-        session.expect("LAB removed")?;
+        session.expect(lab::REMOVED)?;
         let detached = Instant::now();
-        session.expect("LAB frozen")?;
+        session.expect(lab::FROZEN)?;
         thread::sleep(Duration::from_secs(5).saturating_sub(detached.elapsed()));
         session.monitor.attach("media")?;
-        session.expect("LAB thawed")?;
+        session.expect(lab::THAWED)?;
     }
-    session.expect("LAB root recovered")?;
+    session.expect(lab::ROOT_RECOVERED)?;
     drop(session);
-    Guest::boot(root, kernel, "inspect-root")?.expect("LAB root verified")?;
+    Guest::boot(root, kernel, "inspect-root")?.expect(lab::ROOT_VERIFIED)?;
     Ok(())
 }
 
 fn power_trial(root: &Path, kernel: &Path) -> Result<()> {
     File::create_new(root.join("trace.raw"))?;
     let mut guest = Guest::boot(root, kernel, "power")?;
-    guest.expect("LAB durable")?;
-    guest.expect("LAB volatile")?;
+    guest.expect(lab::DURABLE)?;
+    guest.expect(lab::VOLATILE)?;
     drop(guest);
     power::reconstruct(root)?;
-    Guest::boot(root, kernel, "inspect-power")?.expect("LAB durable generation verified")
+    Guest::boot(root, kernel, "inspect-power")?.expect(lab::DURABLE_GENERATION_VERIFIED)
 }
 
 fn main() -> Result<()> {

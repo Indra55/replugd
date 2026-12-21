@@ -41,7 +41,16 @@ impl Monitor {
                 Ok(0) => bail!("QEMU closed the monitor"),
                 Ok(_) => return Ok(serde_json::from_slice(&line)?),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5))
+                    // The non-blocking stream is drained; block in poll() for
+                    // the next byte until the deadline instead of sleeping in
+                    // a 5 ms loop. The timeout also enforces the deadline.
+                    let timeout = deadline.saturating_duration_since(Instant::now());
+                    let ts = rustix::event::Timespec::try_from(timeout)?;
+                    let mut pollfds = [rustix::event::PollFd::new(
+                        self.stream.get_ref(),
+                        rustix::event::PollFlags::IN,
+                    )];
+                    rustix::event::poll(&mut pollfds, Some(&ts))?;
                 }
                 Err(e) => return Err(e.into()),
             }

@@ -1,7 +1,7 @@
 //! A minimal USB-root guest. PID 1 switches to ext4, while a helper stays in RAM.
 use super::{exec, storage, wait_until, workload};
 use anyhow::{Result, bail, ensure};
-use replugd::Fault;
+use replugd::{Fault, lab};
 use rustix::{
     fs::OFlags,
     mount::{MountFlags, UnmountFlags, mount, mount_bind, mount_remount, unmount},
@@ -41,7 +41,7 @@ pub fn provision(device: &str) -> Result<()> {
         &["-q", "-t", "ext4", "-b", "4096", "-d", "/seed", device],
     )?;
     File::open(device)?.sync_all()?;
-    println!("LAB provisioned");
+    println!("{}", lab::PROVISIONED);
     Ok(())
 }
 
@@ -96,7 +96,7 @@ fn helper() -> Result<()> {
     // Round two runs on the ordinary linear path. There is no delay target
     // and the recovery process receives no advance notice from the host.
     storage::absent(&current)?;
-    println!("LAB removed");
+    println!("{}", lab::REMOVED);
     restore_session(id, 2)?;
     Ok(())
 }
@@ -111,7 +111,7 @@ fn observe_freeze() -> Result<u64> {
     let before = tick()?;
     thread::sleep(Duration::from_millis(200));
     ensure!(tick()? == before, "heartbeat advanced while frozen");
-    println!("LAB frozen");
+    println!("{}", lab::FROZEN);
     Ok(before)
 }
 
@@ -127,7 +127,7 @@ fn restore_session(id: [u8; 16], round: u8) -> Result<String> {
     ensure!(tick()? == before, "heartbeat advanced while frozen");
     fs::write("/cg/session/cgroup.freeze", "0")?;
     wait_until(|| tick().is_ok_and(|now| now > before))?;
-    println!("LAB thawed");
+    println!("{}", lab::THAWED);
     fs::write(format!("/done-{round}"), [])?;
     Ok(path)
 }
@@ -171,7 +171,7 @@ pub fn stage() -> Result<()> {
         .custom_flags(OFlags::DIRECT.bits() as i32)
         .open("/record")?;
     rustix::fs::syncfs(&file)?;
-    println!("LAB root mounted");
+    println!("{}", lab::ROOT_MOUNTED);
     fs::write("/run/start", [])?;
     wait("/run/armed")?;
     let start = Instant::now();
@@ -184,7 +184,7 @@ pub fn stage() -> Result<()> {
     workload::verify(&file, 934, 0, 1)?;
     fs::write("/run/synced-1", [])?;
     wait("/run/done-1")?;
-    println!("LAB live");
+    println!("{}", lab::LIVE);
     live_writes(&file)?;
     fs::write("/run/synced-2", [])?;
     wait("/run/done-2")?;
@@ -193,7 +193,7 @@ pub fn stage() -> Result<()> {
     ensure!(fs::metadata("/")?.dev() == root, "root changed");
     drop(file);
     mount_remount("/", MountFlags::RDONLY, "")?;
-    println!("LAB root recovered");
+    println!("{}", lab::ROOT_RECOVERED);
     Ok(())
 }
 
@@ -224,6 +224,6 @@ pub fn inspect(device: &str) -> Result<()> {
     mount(device, "/mnt", "ext4", MountFlags::RDONLY, Some(c"noload"))?;
     workload::verify(&File::open("/mnt/record")?, 934, 0, 2)?;
     unmount("/mnt", UnmountFlags::empty())?;
-    println!("LAB root verified");
+    println!("{}", lab::ROOT_VERIFIED);
     Ok(())
 }
