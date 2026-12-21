@@ -35,12 +35,12 @@ fn backend(mode: &str) -> &'static str {
     }
 }
 
-fn qemu(mode: &str) -> Result<Command> {
-    // Resolve local tools relative to target/{debug,release}/replugd-lab.
-    let exe = env::current_exe()?;
-    let local = exe.ancestors().nth(3).map(|dir| dir.join(".tools/usr"));
-    let mut cmd = if let Some(local) = local.filter(|p| p.join("bin/qemu-system-x86_64").is_file())
-    {
+fn qemu(mode: &str) -> Command {
+    // The lab QEMU tools are staged under .tools/usr at the repo root. Using
+    // the compile-time CARGO_MANIFEST_DIR keeps this working even if the binary
+    // is moved out of target/{debug,release}/ or the layout changes.
+    let local = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tools/usr");
+    let mut cmd = if local.join("bin/qemu-system-x86_64").is_file() {
         let mut cmd = Command::new(local.join("bin/qemu-system-x86_64"));
         cmd.env_clear()
             .env("LD_LIBRARY_PATH", local.join("lib"))
@@ -79,7 +79,7 @@ fn qemu(mode: &str) -> Result<Command> {
         "-blockdev",
         "driver=raw,node-name=decoy,file.driver=file,file.filename=decoy.raw",
     ]);
-    Ok(cmd)
+    cmd
 }
 
 fn wait_for(vm: &mut Vm, log: &mut BufReader<File>, expected: &str) -> Result<()> {
@@ -124,7 +124,7 @@ impl Guest {
             .truncate(true)
             .open(root.join("serial.log"))?;
         let log = BufReader::new(File::open(root.join("serial.log"))?);
-        let mut vm = Vm(qemu(mode)?
+        let mut vm = Vm(qemu(mode)
             .current_dir(root)
             .arg("-kernel")
             .arg(kernel)
