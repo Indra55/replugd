@@ -58,12 +58,14 @@ fn guid(mut id: [u8; 16], gpt: bool) -> String {
         id[4..6].reverse();
         id[6..8].reverse();
     }
-    let mut result = String::new();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(36);
     for (i, byte) in id.iter().enumerate() {
         if matches!(i, 4 | 6 | 8 | 10) {
             result.push('-');
         }
-        result.push_str(&format!("{byte:02x}"));
+        result.push(HEX[(byte >> 4) as usize] as char);
+        result.push(HEX[(byte & 0x0f) as usize] as char);
     }
     result
 }
