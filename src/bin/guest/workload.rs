@@ -1,7 +1,7 @@
 //! A single direct-I/O writer with a new record and one overwritten slot per round.
 use super::{exec, mount_id, storage};
 use anyhow::{Context, Result, ensure};
-use replugd::{BLOCK, Fault, Scenario, record};
+use replugd::{BLOCK, Fault, Scenario, lab, record};
 use rustix::{
     fs::OFlags,
     mount::{MountFlags, UnmountFlags, mount, unmount},
@@ -172,7 +172,7 @@ pub fn run(mut device: String, config: &Scenario) -> Result<()> {
     validate(&file, config)?;
     drop(file);
     unmount("/mnt", UnmountFlags::empty())?;
-    println!("LAB unmounted");
+    println!("{}", lab::UNMOUNTED);
     Ok(())
 }
 
@@ -196,7 +196,7 @@ pub fn inspect(device: &str, config: &Scenario) -> Result<()> {
     mount(device, "/mnt", "ext4", MountFlags::RDONLY, Some(c"noload"))?;
     validate(&File::open("/mnt/records")?, config)?;
     unmount("/mnt", UnmountFlags::empty())?;
-    println!("LAB verified");
+    println!("{}", lab::VERIFIED);
     Ok(())
 }
 
@@ -218,10 +218,10 @@ pub fn power(device: &str) -> Result<()> {
         .open(storage::MAP)?;
     put(&file, replugd::POWER_SEED, replugd::POWER_SLOT, 1)?;
     file.sync_data()?;
-    println!("LAB durable");
+    println!("{}", lab::DURABLE);
     put(&file, replugd::POWER_SEED, replugd::POWER_SLOT, 2)?;
     verify(&file, replugd::POWER_SEED, replugd::POWER_SLOT, 2)?;
-    println!("LAB volatile");
+    println!("{}", lab::VOLATILE);
     loop {
         thread::park();
     }
@@ -234,6 +234,6 @@ pub fn inspect_power(device: &str) -> Result<()> {
         replugd::POWER_SLOT,
         1,
     )?;
-    println!("LAB durable generation verified");
+    println!("{}", lab::DURABLE_GENERATION_VERIFIED);
     Ok(())
 }
