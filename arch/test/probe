@@ -11,6 +11,8 @@ if $b grep -qw direct=1 /proc/cmdline; then
     mount /dev/sda2 /home
     udevadm settle
     replugd profile --exclusive-custody >/run/enrolled 2>/run/notice
+    replugd verify-trial-disk </run/enrolled
+    if $b sed 's/LAB0001/LAB0002/' /run/enrolled | replugd verify-trial-disk; then exit 1; fi
     echo PROFILE_BEGIN
     $b cat /run/enrolled
     echo PROFILE_END

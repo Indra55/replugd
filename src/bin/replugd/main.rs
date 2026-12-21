@@ -35,6 +35,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&profile)?);
         }
         (Some("rules"), None) => print_rules()?,
+        (Some("verify-trial-disk"), None) => verify_trial_disk()?,
         (Some("status"), None) => watch::status(),
         (Some("check-trial-args"), None) => ensure!(
             validate_boot(&fs::read_to_string("/proc/cmdline")?)?,
@@ -42,8 +43,23 @@ fn main() -> Result<()> {
         ),
         (Some("watch"), None) => start_watcher()?,
         (Some("monitor"), None) => watch::monitor()?,
-        _ => bail!("usage: replugd check | profile [--exclusive-custody] | rules | status"),
+        _ => bail!(
+            "usage: replugd check | profile [--exclusive-custody] | rules | status | verify-trial-disk"
+        ),
     }
+    Ok(())
+}
+
+// On the ordinary boot, compare the mounted disk with the rehearsal and
+// exercise the watcher's read-only checks without creating any maps.
+fn verify_trial_disk() -> Result<()> {
+    let expected: Profile = serde_json::from_reader(io::stdin())?;
+    expected.validate()?;
+    let mut mounted = discover(true)?;
+    mounted.exclusive_custody = expected.exclusive_custody;
+    ensure!(mounted == expected, "mounted disk differs from rehearsal");
+    ensure!(mounted.candidate()?.is_some(), "enrolled USB disk missing");
+    println!("Mounted USB disk and on-disk identifiers match the rehearsal.");
     Ok(())
 }
 

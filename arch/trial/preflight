@@ -1,0 +1,39 @@
+#!/usr/bin/bash -p
+# Read-only checks on the normal boot. Never load maps or edit the boot menu.
+set -euo pipefail
+export PATH=/usr/bin LC_ALL=C
+fail() { echo "STOP. Keep the drive connected. $*" >&2; exit 1; }
+(( EUID == 0 && ($# == 1 || $# == 2) )) || fail "Usage: sudo ./arch/trial/preflight STAGE [LEGACY_STAGE]"
+here=$(realpath -e -- "$(dirname "$0")")
+# shellcheck source=arch/trial/inputs.sh
+source "$here/inputs.sh"
+# shellcheck source=arch/trial/menu.sh
+source "$here/menu.sh"
+legacy=''
+if (( $# == 2 )); then legacy=$(realpath -e -- "$2"); fi
+cd -- "$1"
+verify_tested_trial || fail "Rehearsal missing or out of date."
+verify_trial_mounts || fail "Enrolled mounts changed."
+"$here/../../target/release/replugd" verify-trial-disk <stage/etc/usb-root.json
+menu_base
+check_normal_menu
+echo "Normal GRUB references and syntax checked."
+if [[ -n $legacy ]]; then
+    # A legacy installation occupied the entire custom menu. Refuse even
+    # partial matches, extra entries or a missing original rehearsal.
+    [[ -f $cfg && -f $img ]] || fail "Legacy installation incomplete."
+    (
+        cd -- "$legacy"
+        sha256sum custom.cfg initramfs-linux-usbroot.img "$trial_kernel" /etc/fstab | cmp -s - sums ||
+            fail "Legacy inputs changed."
+        sha256sum sums | cmp -s - tested || fail "Legacy rehearsal checksum mismatch."
+        grep -q '^TRIAL_PASSED' serial.log || fail "Legacy rehearsal missing."
+        cmp -s custom.cfg "$cfg" || fail "Installed menu differs from legacy copy."
+        cmp -s initramfs-linux-usbroot.img "$img" || fail "Installed image differs from legacy copy."
+        grub-script-check "$cfg"
+    )
+    echo "Installed legacy menu and image match the earlier rehearsal."
+elif [[ -e $img || -e $alongside_img ]] || { [[ -f $cfg ]] && grep -Eq 'usbroot-trial|initramfs-linux-usbroot|replugd-ssd-trial|initramfs-linux-replugd|# replugd-' "$cfg"; }; then
+    "$here/manage" status
+fi
+echo "Read-only preflight passed. Keep the drive connected. No boot changes made."
