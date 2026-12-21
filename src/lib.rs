@@ -1,4 +1,6 @@
 //! The host and the guest build from the same closed set of test scenarios.
+pub mod lab;
+
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 

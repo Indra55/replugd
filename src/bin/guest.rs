@@ -6,7 +6,7 @@ mod storage;
 #[path = "guest/workload.rs"]
 mod workload;
 use anyhow::{Context, Result, bail, ensure};
-use replugd::{SECTORS, Scenario};
+use replugd::{SECTORS, Scenario, lab};
 use rustix::{
     fs::OFlags,
     mount::{MountFlags, mount},
@@ -171,17 +171,17 @@ fn experiment() -> Result<()> {
         .open("/mnt/data")?;
     ensure!(check(&file, 0)?, "initial data mismatch");
     let original_mount = mount_id()?;
-    println!("LAB ready");
+    println!("{}", lab::READY);
     wait_until(|| !Path::new("/sys/block/sda").exists())?;
     thread::scope(|scope| -> Result<()> {
         let reader = scope.spawn(|| {
-            println!("LAB removed");
+            println!("{}", lab::REMOVED);
             let start = Instant::now();
             let result = check(&file, 4096);
             (result, start.elapsed())
         });
         let returned = disk()?;
-        println!("LAB returned");
+        println!("{}", lab::RETURNED);
         if protected {
             ensure!(
                 !reader.is_finished(),
@@ -201,10 +201,10 @@ fn experiment() -> Result<()> {
                 result? && elapsed >= Duration::from_secs(5) && check(&file, 8192)?,
                 "missing stall or corrupt data"
             );
-            println!("LAB recovered");
+            println!("{}", lab::RECOVERED);
         } else if matches!(result, Err(ref e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()))
         {
-            println!("LAB expected EIO");
+            println!("{}", lab::EXPECTED_EIO);
         } else {
             bail!("expected I/O failure, got {result:?}");
         }
